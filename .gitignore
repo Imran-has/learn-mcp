@@ -17,3 +17,9 @@ coverage/
 
 # OS and editor clutter
 .DS_Store
+
+# Local helper scripts with credentials
+get-tokens.ps1
+get-token.ps1
+embed-policies.ps1
+deploy-all.ps1

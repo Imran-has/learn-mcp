@@ -1,0 +1,14 @@
+# Copy this file to .dev.vars and fill in real values for local development.
+# Never commit .dev.vars — it is in .gitignore.
+
+BETTER_AUTH_SECRET=replace-with-a-long-random-string
+BETTER_AUTH_URL=http://localhost:8787
+DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
+# Leave blank to use the real Workers AI bge-m3 model.
+# Set to "deterministic" in tests to skip the AI binding and get a fast fake embedding.
+TEST_EMBEDDER=
+# Org IDs for the two seed companies — required by npm run embed and npm run eval:retrieval.
+# Find these values in your Neon database after running npm run embed, or in the
+# sign-up responses when you created the two company accounts.
+COMPANY_A_ORG_ID=
+COMPANY_B_ORG_ID=

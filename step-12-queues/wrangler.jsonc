@@ -1,0 +1,20 @@
+{
+	"name": "learn-mcp-step-12",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-08-04",
+	"compatibility_flags": [],
+	"d1_databases": [
+		{
+			"binding": "stockroom_auth_db",
+			"database_name": "stockroom-auth-db",
+			"database_id": "1d05d474-b0ff-43f9-8562-b81a669b39a6"
+		}
+	],
+	// DATABASE_URL is set as a Wrangler secret — not here
+	"ai": {
+		"binding": "AI"
+	},
+	"rules": [
+		{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }
+	]
+}

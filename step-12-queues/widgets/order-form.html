@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { font: 14px system-ui; margin: 0; padding: 16px; }
+  label { display: block; margin-bottom: 4px; font-weight: 500; color: #444; }
+  input, select { width: 100%; padding: 8px; margin-bottom: 12px; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; }
+  button { padding: 10px 20px; background: #3b82f6; color: white; border: none; border-radius: 4px; cursor: pointer; width: 100%; }
+  button:hover { background: #2563eb; }
+  .success { color: #16a34a; padding: 12px; background: #f0fdf4; border-radius: 4px; display: none; }
+</style>
+<form id="form">
+  <label>Customer Name</label>
+  <input id="customer" type="text" placeholder="e.g. Ahmed Khan" required />
+  <label>Product</label>
+  <select id="product"><option value="">Loading products…</option></select>
+  <label>Quantity</label>
+  <input id="qty" type="number" min="1" value="1" required />
+  <button type="submit">Place Order</button>
+</form>
+<div class="success" id="success">Order placed successfully!</div>
+<script type="module">
+/*__EXT_APPS_BUNDLE__*/
+const { App } = globalThis.ExtApps;
+(async () => {
+  const app = new App({ name: "OrderForm", version: "1.0.0" }, {});
+  app.ontoolresult = ({ content }) => {
+    const text = content[0].text;
+    const jsonStart = text.indexOf("\n\n") + 2;
+    const data = JSON.parse(text.slice(jsonStart));
+    const sel = document.getElementById("product");
+    sel.innerHTML = (data.products ?? []).map(p =>
+      `<option value="${p.product_id}">${p.name} ($${p.list_price})</option>`
+    ).join("");
+  };
+  await app.connect();
+
+  document.getElementById("form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const customer = document.getElementById("customer").value;
+    const product = document.getElementById("product").value;
+    const qty = document.getElementById("qty").value;
+    app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: `Place order: customer="${customer}", product="${product}", quantity=${qty}` }],
+    });
+    document.getElementById("form").style.display = "none";
+    document.getElementById("success").style.display = "block";
+  });
+})();
+</script>

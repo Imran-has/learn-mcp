@@ -1,0 +1,19 @@
+{
+	"name": "learn-mcp-step-04",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-08-04",
+	"compatibility_flags": [],
+	"kv_namespaces": [
+		{
+			"binding": "NOTES",
+			"id": "2100f8d968474fe1adfc794b4059b33d"
+		}
+	],
+	"d1_databases": [
+		{
+			"binding": "stockroom_auth_db",
+			"database_name": "stockroom-auth-db",
+			"database_id": "1d05d474-b0ff-43f9-8562-b81a669b39a6"
+		}
+	]
+}

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "stockroom-step-06": {
+      "url": "https://learn-mcp-step-06.aiworkerss.workers.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhYzlkZDQwOTliZWQ4YjgxNjYwOTkxY2MyZjlmN2JhMiIsIm9yZ0lkIjoiZTcxYzkzNDk0YzcyM2I1N2Q4MmQ5ZTNhYjhhZjA4NzMiLCJyb2xlIjoiYWRtaW4iLCJlbWFpbCI6InRlc3RAZXhhbXBsZS5jb20iLCJpYXQiOjE3OTgwNDM0NjcsImV4cCI6MTc5ODEyOTg2N30.8C9PnlM9mVKDcjxwQKIoqPbdZ4BXjJMh_li1v_tCrOw"
+      }
+    }
+  }
+}

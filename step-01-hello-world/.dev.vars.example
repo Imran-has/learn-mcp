@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars and fill in real values.
+# .dev.vars is git-ignored — never commit real secrets.
+
+# No secrets needed for Step 01

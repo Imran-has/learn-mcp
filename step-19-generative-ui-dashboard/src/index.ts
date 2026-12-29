@@ -1,0 +1,709 @@
+import { createMcpHandler } from "agents/mcp/server";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { neon, neonConfig } from "@neondatabase/serverless";
+// Use fetch-based HTTP transport (required for Cloudflare Workers)
+neonConfig.fetchConnectionCache = true;
+import { z } from "zod";
+import {
+  signToken,
+  verifyToken,
+  extractBearer,
+  hashPassword,
+  newId,
+  type AuthEnv,
+  type JwtClaims,
+} from "./auth.js";
+import { embed } from "./embed.js";
+// Widget HTML strings are pre-baked by `npm run build:widgets` (scripts/build-widgets.mjs).
+// Run that script before deploying whenever widget HTML files change.
+import { ordersTableHtml, salesChartHtml, orderFormHtml } from "./widget-html.js";
+
+export interface Env extends AuthEnv {
+  DATABASE_URL: string;
+  AI: Ai;
+  /** Set to "deterministic" in tests to skip the real AI binding. Leave unset in production. */
+  TEST_EMBEDDER?: string;
+}
+
+// ── Auth helpers ──────────────────────────────────────────────────────────────
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+async function resolveCaller(request: Request, env: Env): Promise<JwtClaims | null> {
+  // Accept token from Bearer header or ?token= query param (for clients that can't set headers)
+  const url = new URL(request.url);
+  const token = extractBearer(request) ?? url.searchParams.get("token");
+  if (!token) return null;
+
+  const claims = await verifyToken(token, env.BETTER_AUTH_SECRET);
+  if (!claims) return null;
+
+  const row = await env.stockroom_auth_db
+    .prepare(`SELECT m.role FROM member m WHERE m.userId = ? AND m.organizationId = ?`)
+    .bind(claims.sub, claims.orgId)
+    .first<{ role: string }>();
+
+  if (!row) return null;
+  return { ...claims, role: row.role };
+}
+
+function unauthorizedResponse(env: Env): Response {
+  return new Response(JSON.stringify({ error: "unauthorized" }), {
+    status: 401,
+    headers: {
+      "Content-Type": "application/json",
+      "WWW-Authenticate": `Bearer realm="${env.BETTER_AUTH_URL}"`,
+    },
+  });
+}
+
+// ── Sign-up handler ───────────────────────────────────────────────────────────
+
+async function handleSignup(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  let body: { email?: string; password?: string; name?: string };
+  try { body = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+
+  const { email, password, name } = body;
+  if (!email || !password || !name) return json({ error: "email, password and name are required" }, 400);
+  if (password.length < 8) return json({ error: "password must be at least 8 characters" }, 400);
+
+  const existing = await env.stockroom_auth_db
+    .prepare(`SELECT id FROM "user" WHERE email = ?`).bind(email.toLowerCase()).first();
+  if (existing) return json({ error: "Email already registered" }, 409);
+
+  const userId = newId();
+  const salt = newId();
+  const passwordHash = await hashPassword(password, salt);
+  const storedHash = `${salt}:${passwordHash}`;
+  const now = Date.now();
+
+  await env.stockroom_auth_db
+    .prepare(`INSERT INTO "user" (id, email, passwordHash, name, createdAt) VALUES (?, ?, ?, ?, ?)`)
+    .bind(userId, email.toLowerCase(), storedHash, name, now).run();
+
+  const orgId = newId();
+  const slug = `personal-${userId.slice(0, 8)}`;
+  await env.stockroom_auth_db
+    .prepare(`INSERT INTO "organization" (id, name, slug, createdAt) VALUES (?, ?, ?, ?)`)
+    .bind(orgId, `${name}'s Company`, slug, now).run();
+
+  await env.stockroom_auth_db
+    .prepare(`INSERT INTO "member" (id, userId, organizationId, role, createdAt) VALUES (?, ?, ?, ?, ?)`)
+    .bind(newId(), userId, orgId, "admin", now).run();
+
+  // Seed sales data after response is sent — don't block signup on Neon
+  ctx.waitUntil(seedOrgData(env.DATABASE_URL, orgId));
+
+  return json({ message: "Account created. Use /auth/signin to get a token.", userId, orgId });
+}
+
+// ── Sign-in handler ───────────────────────────────────────────────────────────
+
+async function handleSignin(request: Request, env: Env): Promise<Response> {
+  let body: { email?: string; password?: string; orgId?: string };
+  try { body = await request.json(); } catch { return json({ error: "Invalid JSON" }, 400); }
+
+  const { email, password } = body;
+  if (!email || !password) return json({ error: "email and password are required" }, 400);
+
+  const user = await env.stockroom_auth_db
+    .prepare(`SELECT id, passwordHash, name FROM "user" WHERE email = ?`)
+    .bind(email.toLowerCase()).first<{ id: string; passwordHash: string; name: string }>();
+  if (!user) return json({ error: "Invalid email or password" }, 401);
+
+  const [salt, storedHash] = user.passwordHash.split(":");
+  const hash = await hashPassword(password, salt);
+  if (hash !== storedHash) return json({ error: "Invalid email or password" }, 401);
+
+  let orgId = body.orgId;
+  let role: string;
+
+  if (orgId) {
+    const membership = await env.stockroom_auth_db
+      .prepare(`SELECT role FROM "member" WHERE userId = ? AND organizationId = ?`)
+      .bind(user.id, orgId).first<{ role: string }>();
+    if (!membership) return json({ error: "Not a member of that organization" }, 403);
+    role = membership.role;
+  } else {
+    const membership = await env.stockroom_auth_db
+      .prepare(`SELECT m.organizationId, m.role FROM "member" m WHERE m.userId = ? LIMIT 1`)
+      .bind(user.id).first<{ organizationId: string; role: string }>();
+    if (!membership) return json({ error: "User has no organization" }, 500);
+    orgId = membership.organizationId;
+    role = membership.role;
+  }
+
+  const token = await signToken(
+    { sub: user.id, orgId, role, email: email.toLowerCase() },
+    env.BETTER_AUTH_SECRET
+  );
+  return json({ token, userId: user.id, orgId, role });
+}
+
+// ── Seed helper: copy demo data into a new org ────────────────────────────────
+
+async function seedOrgData(databaseUrl: string, orgId: string) {
+  const sql = neon(databaseUrl);
+
+  await sql`
+    INSERT INTO categories (org_id, category_id, name)
+    SELECT ${orgId}, category_id, name FROM categories WHERE org_id = 'demo-org'
+    ON CONFLICT DO NOTHING
+  `;
+  await sql`
+    INSERT INTO products (org_id, product_id, name, category_id, list_price)
+    SELECT ${orgId}, product_id, name, category_id, list_price FROM products WHERE org_id = 'demo-org'
+    ON CONFLICT DO NOTHING
+  `;
+  await sql`
+    INSERT INTO customers (org_id, customer_id, name, email, city)
+    SELECT ${orgId}, customer_id, name, email, city FROM customers WHERE org_id = 'demo-org'
+    ON CONFLICT DO NOTHING
+  `;
+  await sql`
+    INSERT INTO orders (org_id, order_id, customer_id, order_date)
+    SELECT ${orgId}, order_id, customer_id, order_date FROM orders WHERE org_id = 'demo-org'
+    ON CONFLICT DO NOTHING
+  `;
+  await sql`
+    INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price)
+    SELECT ${orgId}, order_id, product_id, quantity, unit_price FROM order_items WHERE org_id = 'demo-org'
+    ON CONFLICT DO NOTHING
+  `;
+}
+
+// ── Named business questions — fixed SQL, never from the model ────────────────
+
+const BUSINESS_QUESTIONS = {
+  monthly_revenue: `
+    SELECT to_char(o.order_date, 'YYYY-MM') AS month,
+           SUM(i.quantity * i.unit_price) AS revenue
+    FROM orders o JOIN order_items i USING (org_id, order_id)
+    WHERE o.org_id = $1
+    GROUP BY month ORDER BY month
+  `,
+  top_products: `
+    SELECT p.name, SUM(i.quantity) AS units_sold,
+           SUM(i.quantity * i.unit_price) AS revenue
+    FROM order_items i JOIN products p USING (org_id, product_id)
+    WHERE i.org_id = $1
+    GROUP BY p.name ORDER BY revenue DESC LIMIT 5
+  `,
+  best_customers: `
+    SELECT c.name, c.city, COUNT(DISTINCT o.order_id) AS orders,
+           SUM(i.quantity * i.unit_price) AS total_spent
+    FROM orders o
+    JOIN customers c USING (org_id, customer_id)
+    JOIN order_items i USING (org_id, order_id)
+    WHERE o.org_id = $1
+    GROUP BY c.name, c.city ORDER BY total_spent DESC LIMIT 5
+  `,
+  revenue_by_category: `
+    SELECT cat.name AS category, SUM(i.quantity * i.unit_price) AS revenue
+    FROM order_items i
+    JOIN products p USING (org_id, product_id)
+    JOIN categories cat USING (org_id, category_id)
+    WHERE i.org_id = $1
+    GROUP BY cat.name ORDER BY revenue DESC
+  `,
+  orders_by_city: `
+    SELECT c.city, COUNT(DISTINCT o.order_id) AS orders,
+           SUM(i.quantity * i.unit_price) AS revenue
+    FROM orders o
+    JOIN customers c USING (org_id, customer_id)
+    JOIN order_items i USING (org_id, order_id)
+    WHERE o.org_id = $1
+    GROUP BY c.city ORDER BY revenue DESC
+  `,
+  average_order_value: `
+    SELECT ROUND(AVG(order_total),2) AS avg_order_value
+    FROM (
+      SELECT o.order_id, SUM(i.quantity * i.unit_price) AS order_total
+      FROM orders o JOIN order_items i USING (org_id, order_id)
+      WHERE o.org_id = $1
+      GROUP BY o.order_id
+    ) t
+  `,
+  product_mix_per_customer: `
+    SELECT c.name AS customer, p.name AS product, SUM(i.quantity) AS units
+    FROM orders o
+    JOIN customers c USING (org_id, customer_id)
+    JOIN order_items i USING (org_id, order_id)
+    JOIN products p USING (org_id, product_id)
+    WHERE o.org_id = $1
+    GROUP BY c.name, p.name ORDER BY c.name, units DESC
+  `,
+  repeat_customers: `
+    SELECT c.name, COUNT(DISTINCT o.order_id) AS order_count
+    FROM orders o JOIN customers c USING (org_id, customer_id)
+    WHERE o.org_id = $1
+    GROUP BY c.name HAVING COUNT(DISTINCT o.order_id) > 1
+    ORDER BY order_count DESC
+  `,
+  quarterly_revenue: `
+    SELECT to_char(o.order_date, 'YYYY "Q"Q') AS quarter,
+           SUM(i.quantity * i.unit_price) AS revenue
+    FROM orders o JOIN order_items i USING (org_id, order_id)
+    WHERE o.org_id = $1
+    GROUP BY quarter ORDER BY quarter
+  `,
+  low_stock_products: `
+    SELECT p.name, SUM(i.quantity) AS total_sold, p.list_price
+    FROM order_items i JOIN products p USING (org_id, product_id)
+    WHERE i.org_id = $1
+    GROUP BY p.name, p.list_price ORDER BY total_sold ASC LIMIT 5
+  `,
+} as const;
+
+type QuestionKey = keyof typeof BUSINESS_QUESTIONS;
+
+// ── MCP handler factory ───────────────────────────────────────────────────────
+
+function makeMcpHandler(env: Env, caller: JwtClaims) {
+  const sql = neon(env.DATABASE_URL);
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return createMcpHandler((() => {
+    const server = new McpServer({
+      name: "learn-mcp-step-19",
+      version: "0.0.1",
+    });
+
+    server.tool(
+      "describe_schema",
+      "Return the tables, columns and keys in the sales database for the signed-in user's company. Call this first to understand the data before answering questions.",
+      {},
+      { readOnlyHint: true, openWorldHint: false },
+      async () => {
+        const tables = await sql`
+          SELECT table_name, column_name, data_type, is_nullable
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name IN ('categories','products','customers','orders','order_items')
+          ORDER BY table_name, ordinal_position
+        `;
+        const fkeys = await sql`
+          SELECT tc.table_name, kcu.column_name,
+                 ccu.table_name AS foreign_table, ccu.column_name AS foreign_column
+          FROM information_schema.table_constraints tc
+          JOIN information_schema.key_column_usage kcu
+            ON tc.constraint_name = kcu.constraint_name
+          JOIN information_schema.constraint_column_usage ccu
+            ON ccu.constraint_name = tc.constraint_name
+          WHERE tc.constraint_type = 'FOREIGN KEY'
+            AND tc.table_schema = 'public'
+          ORDER BY tc.table_name
+        `;
+        const tableNames = [...new Set((tables as Record<string, unknown>[]).map((r) => r["table_name"] as string))];
+        return {
+          content: [{ type: "text", text: `Sales schema: ${tableNames.join(", ")}. Each row is scoped to org_id = '${caller.orgId}'.` }],
+          structuredContent: { tables, foreignKeys: fkeys },
+        };
+      }
+    );
+
+    server.tool(
+      "answer_business_question",
+      "Run one of ten named business questions against your company's sales data. Each question runs a fixed, reviewed SQL query — the model cannot inject or modify SQL. Use describe_schema first if unsure which question fits.",
+      {
+        question: z.enum([
+          "monthly_revenue",
+          "top_products",
+          "best_customers",
+          "revenue_by_category",
+          "orders_by_city",
+          "average_order_value",
+          "product_mix_per_customer",
+          "repeat_customers",
+          "quarterly_revenue",
+          "low_stock_products",
+        ] as [QuestionKey, ...QuestionKey[]]).describe(
+          "Which business question to answer. E.g. 'monthly_revenue' for revenue per month."
+        ),
+      },
+      { readOnlyHint: true, openWorldHint: false },
+      async ({ question }) => {
+        const rows = (await sql.query(BUSINESS_QUESTIONS[question], [caller.orgId])) as unknown as Record<string, unknown>[];
+        const text = rows.length === 0
+          ? `No data found for '${question}' in your company.`
+          : `${question}: ${rows.length} row(s).`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: { question, rows },
+        };
+      }
+    );
+
+    server.tool(
+      "compare_designs",
+      "Run the same question against the flat (un-normalized) staging table and the normalized tables, then highlight anomalies. Use this to understand why normalization matters.",
+      {
+        question: z.enum(["monthly_revenue", "top_products", "best_customers"]).describe(
+          "Which question to compare. Limited to questions that make sense on the flat table."
+        ),
+      },
+      { readOnlyHint: true, openWorldHint: false },
+      async ({ question }) => {
+        const flatQueries: Record<string, string> = {
+          monthly_revenue: `SELECT to_char(order_date,'YYYY-MM') AS month, SUM(quantity*unit_price) AS revenue FROM staging.flat_sales WHERE org_id=$1 GROUP BY month ORDER BY month`,
+          top_products:    `SELECT products AS name, SUM(quantity) AS units_sold, SUM(quantity*unit_price) AS revenue FROM staging.flat_sales WHERE org_id=$1 GROUP BY products ORDER BY revenue DESC LIMIT 5`,
+          best_customers:  `SELECT customer_name AS name, customer_city AS city, COUNT(*) AS orders, SUM(quantity*unit_price) AS total_spent FROM staging.flat_sales WHERE org_id=$1 GROUP BY customer_name, customer_city ORDER BY total_spent DESC LIMIT 5`,
+        };
+
+        const flatRows = (await sql.query(flatQueries[question], [caller.orgId])) as unknown as Record<string, unknown>[];
+        const normRows = (await sql.query(BUSINESS_QUESTIONS[question as QuestionKey], [caller.orgId])) as unknown as Record<string, unknown>[];
+
+        let anomalyNote = "";
+        if (question === "best_customers") {
+          const cities = await sql`
+            SELECT customer_name, array_agg(DISTINCT customer_city) AS cities
+            FROM staging.flat_sales WHERE org_id = ${caller.orgId}
+            GROUP BY customer_name HAVING COUNT(DISTINCT customer_city) > 1
+          `;
+          if (cities.length > 0) {
+            anomalyNote = `Update anomaly: ${(cities as Record<string, unknown>[]).map((r) => `${r["customer_name"]} has cities ${(r["cities"] as string[]).join(", ")}`).join("; ")}`;
+          }
+        }
+
+        return {
+          content: [{ type: "text", text: `Flat: ${flatRows.length} row(s). Normalized: ${normRows.length} row(s).${anomalyNote ? " " + anomalyNote : ""}` }],
+          structuredContent: { question, flat: flatRows, normalized: normRows, anomalyNote },
+        };
+      }
+    );
+
+    server.tool(
+      "list_company_members",
+      "List all members of the signed-in user's company. Only admins may call this.",
+      {},
+      { readOnlyHint: true, openWorldHint: false },
+      async () => {
+        if (caller.role !== "admin") {
+          return { content: [{ type: "text", text: "403 Forbidden: only company admins can list members." }], isError: true };
+        }
+        const rows = await env.stockroom_auth_db
+          .prepare(`SELECT u.email, u.name, m.role FROM "member" m JOIN "user" u ON u.id = m.userId WHERE m.organizationId = ?`)
+          .bind(caller.orgId).all<{ email: string; name: string; role: string }>();
+        const members = rows.results ?? [];
+        return {
+          content: [{ type: "text", text: `${members.length} member(s) in your company.` }],
+          structuredContent: { orgId: caller.orgId, members },
+        };
+      }
+    );
+
+    // ── Semantic search: policy passages ─────────────────────────────────────
+
+    server.tool(
+      "search_sales_policy",
+      "Search this company's sales policies by meaning. Returns up to 3 passages with document, line and similarity score. If nothing is close enough, returns abstained: true — tell the user the policies do not cover this question.",
+      {
+        question: z.string().max(500).describe(
+          "A natural-language question about sales policy, e.g. 'Can a new customer get a discount?' or 'How long does a customer have to return an item?'"
+        ),
+      },
+      { readOnlyHint: true, openWorldHint: false },
+      async ({ question }) => {
+        const vector = await embed(question, env);
+        // Format as a Postgres vector literal that pgvector understands.
+        const vectorLiteral = `[${vector.join(",")}]`;
+
+        // Set the tenant so row-level security applies, then search.
+        const rows = await sql`
+          SELECT
+            id,
+            document_id,
+            line,
+            content,
+            1 - (embedding <=> ${vectorLiteral}::vector) AS similarity
+          FROM policy_passages
+          WHERE org_id = ${caller.orgId}
+            AND embedding IS NOT NULL
+          ORDER BY embedding <=> ${vectorLiteral}::vector
+          LIMIT 3
+        ` as unknown as Array<{
+          id: string;
+          document_id: string;
+          line: number;
+          content: string;
+          similarity: number;
+        }>;
+
+        // Abstain when there are no results or the best match is too weak.
+        const THRESHOLD = 0.5;
+        if (rows.length === 0 || rows[0]!.similarity < THRESHOLD) {
+          return {
+            content: [{ type: "text", text: "The sales policies do not cover this question. Please consult your manager." }],
+            structuredContent: { abstained: true, message: "The sales policies do not cover this question. Please consult your manager." },
+          };
+        }
+
+        const passages = rows.map((r) => ({
+          document_id: r.document_id,
+          line: r.line,
+          content: r.content,
+          similarity: Math.round(r.similarity * 1000) / 1000,
+        }));
+
+        return {
+          content: [{ type: "text", text: `Found ${passages.length} relevant passage(s).` }],
+          structuredContent: { abstained: false, passages },
+        };
+      }
+    );
+
+    // ── Semantic search: products ─────────────────────────────────────────────
+
+    server.tool(
+      "find_products",
+      "Find products by meaning from their descriptions. For example: 'something for cold storage' or 'heavy duty packaging'. Returns up to 5 matching products scoped to your company.",
+      {
+        query: z.string().max(300).describe(
+          "A natural-language description of what you are looking for, e.g. 'heavy duty packaging' or 'something that keeps items cold'."
+        ),
+      },
+      { readOnlyHint: true, openWorldHint: false },
+      async ({ query }) => {
+        const vector = await embed(query, env);
+        const vectorLiteral = `[${vector.join(",")}]`;
+
+        const rows = await sql`
+          SELECT
+            product_id,
+            name,
+            1 - (description_embedding <=> ${vectorLiteral}::vector) AS similarity
+          FROM products
+          WHERE org_id = ${caller.orgId}
+            AND description_embedding IS NOT NULL
+          ORDER BY description_embedding <=> ${vectorLiteral}::vector
+          LIMIT 5
+        ` as unknown as Array<{
+          product_id: string;
+          name: string;
+          similarity: number;
+        }>;
+
+        if (rows.length === 0) {
+          return {
+            content: [{ type: "text", text: "No products found matching that description." }],
+            structuredContent: { message: "No products found matching that description." },
+          };
+        }
+
+        const products = rows.map((r) => ({
+          product_id: r.product_id,
+          name: r.name,
+          similarity: Math.round(r.similarity * 1000) / 1000,
+        }));
+
+        return {
+          content: [{ type: "text", text: `Found ${products.length} product(s) matching your description.` }],
+          structuredContent: { products },
+        };
+      }
+    );
+
+    // ── Admin: add or replace a policy document ───────────────────────────────
+
+    server.tool(
+      "add_policy_document",
+      "Add or replace a policy document for your company. Splits the document into one passage per line, embeds each passage, and stores them. Replaces the previous version of this document. Admin only.",
+      {
+        name: z.string().max(100).describe(
+          "Short identifier for this document, e.g. 'discount-policy' or 'returns-policy'. Must be unique within your company."
+        ),
+        content: z.string().max(10000).describe(
+          "The full text of the policy. Each non-empty line becomes one searchable passage. Maximum 100 lines."
+        ),
+      },
+      { readOnlyHint: false, destructiveHint: true },
+      async ({ name, content }) => {
+        // Admin-only gate.
+        if (caller.role !== "admin") {
+          return {
+            content: [{ type: "text", text: "403 Forbidden: only company admins can add policy documents." }],
+            isError: true,
+          };
+        }
+
+        const lines = content.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+        if (lines.length > 100) {
+          return {
+            content: [{ type: "text", text: `Document too large (max 100 lines, got ${lines.length}).` }],
+            isError: true,
+          };
+        }
+
+        // Embed all lines first (before touching the DB), so a Workers AI
+        // failure rolls back gracefully without leaving a half-inserted document.
+        const embeddings: number[][] = [];
+        for (const line of lines) {
+          embeddings.push(await embed(line, env));
+        }
+
+        // Delete the previous version (CASCADE removes its passages), then
+        // insert the new document and all passages inside a single transaction.
+        // We use sql.query() with parameterized placeholders so we can run
+        // sequential statements that depend on each other (the INSERT RETURNING
+        // gives us the document id before we insert passages).
+        await sql`BEGIN`;
+        try {
+          // Set the row-level security context for this transaction.
+          await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+
+          // Remove old document (cascade deletes its passages).
+          await sql`
+            DELETE FROM policy_documents
+            WHERE org_id = ${caller.orgId} AND name = ${name}
+          `;
+
+          // Insert new document header and capture the generated UUID.
+          const [docRow] = await sql`
+            INSERT INTO policy_documents (org_id, name)
+            VALUES (${caller.orgId}, ${name})
+            RETURNING id
+          ` as unknown as [{ id: string }];
+          const documentId = docRow.id;
+
+          // Insert one passage per line with its embedding.
+          for (let i = 0; i < lines.length; i++) {
+            const vectorLiteral = `[${embeddings[i]!.join(",")}]`;
+            await sql`
+              INSERT INTO policy_passages (org_id, document_id, line, content, embedding)
+              VALUES (
+                ${caller.orgId},
+                ${documentId},
+                ${i + 1},
+                ${lines[i]!},
+                ${vectorLiteral}::vector
+              )
+            `;
+          }
+
+          await sql`COMMIT`;
+        } catch (err) {
+          await sql`ROLLBACK`;
+          throw err;
+        }
+
+        return {
+          content: [{ type: "text", text: `Policy document '${name}' stored with ${lines.length} passage(s).` }],
+          structuredContent: { success: true, document: name, passages: lines.length },
+        };
+      }
+    );
+
+    // ── MCP Apps: UI resources ────────────────────────────────────────────────
+    // Cast to `any` because registerAppResource/registerAppTool come from
+    // @modelcontextprotocol/ext-apps which declares McpServer from
+    // @modelcontextprotocol/server, while this file imports from
+    // @modelcontextprotocol/sdk — structurally compatible at runtime.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const appServer = server as any;
+
+    registerAppResource(appServer, "OrdersTable", "ui://widgets/orders-table", {},
+      async () => ({ contents: [{ uri: "ui://widgets/orders-table", mimeType: RESOURCE_MIME_TYPE, text: ordersTableHtml }] })
+    );
+    registerAppResource(appServer, "SalesChart", "ui://widgets/sales-chart", {},
+      async () => ({ contents: [{ uri: "ui://widgets/sales-chart", mimeType: RESOURCE_MIME_TYPE, text: salesChartHtml }] })
+    );
+    registerAppResource(appServer, "OrderForm", "ui://widgets/order-form", {},
+      async () => ({ contents: [{ uri: "ui://widgets/order-form", mimeType: RESOURCE_MIME_TYPE, text: orderFormHtml }] })
+    );
+
+    // ── MCP Apps: interactive tools ───────────────────────────────────────────
+
+    registerAppTool(appServer, "list_orders", {
+      description: "Show a table of recent orders for your company. Use this when the user asks to see orders, view recent sales, or browse order history.",
+      inputSchema: z.object({ limit: z.number().min(1).max(50).default(10).describe("Number of orders to return (max 50)") }),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/orders-table" } },
+    }, async ({ limit }: { limit: number }) => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const rows = await sql`
+        SELECT o.order_id, c.name AS customer_name, o.order_date,
+          COUNT(oi.product_id) AS item_count,
+          SUM(oi.quantity * oi.unit_price) AS total
+        FROM orders o
+        JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+        JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+        WHERE o.org_id = ${caller.orgId}
+        GROUP BY o.order_id, c.name, o.order_date
+        ORDER BY o.order_date DESC
+        LIMIT ${limit}
+      `;
+      const summary = `${rows.length} recent orders for ${caller.orgId}`;
+      const data = { summary, orders: rows };
+      return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
+    });
+
+    registerAppTool(appServer, "get_sales_summary", {
+      description: "Show a bar chart of monthly sales revenue. Use this when the user asks for sales trends, revenue overview, or monthly performance.",
+      inputSchema: z.object({ months: z.number().min(1).max(12).default(6).describe("Number of past months to include") }),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/sales-chart" } },
+    }, async ({ months }: { months: number }) => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const rows = await sql`
+        SELECT TO_CHAR(o.order_date, 'Mon YYYY') AS label,
+          SUM(oi.quantity * oi.unit_price) AS value
+        FROM orders o
+        JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+        WHERE o.org_id = ${caller.orgId}
+          AND o.order_date >= CURRENT_DATE - (${months} * INTERVAL '1 month')
+        GROUP BY TO_CHAR(o.order_date, 'Mon YYYY'), DATE_TRUNC('month', o.order_date)
+        ORDER BY DATE_TRUNC('month', o.order_date)
+      `;
+      const total = rows.reduce((s: number, r: unknown) => s + Number((r as Record<string, unknown>)["value"]), 0);
+      const summary = `Total revenue last ${months} months: $${total.toFixed(2)}`;
+      const data = { summary, points: rows };
+      return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
+    });
+
+    registerAppTool(appServer, "show_order_form", {
+      description: "Show an order entry form so the user can place a new order. Use this when the user wants to create an order, place an order, or buy something.",
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/order-form" } },
+    }, async () => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const products = await sql`
+        SELECT product_id, name, list_price FROM products WHERE org_id = ${caller.orgId} ORDER BY name
+      `;
+      const summary = `Order form ready. ${products.length} products available.`;
+      const data = { summary, products };
+      return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
+    });
+
+    return server;
+  }) as any);
+}
+
+// ── Main fetch handler ────────────────────────────────────────────────────────
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/auth/signup" && request.method === "POST") return handleSignup(request, env, ctx);
+    if (url.pathname === "/auth/signin" && request.method === "POST") return handleSignin(request, env);
+
+    if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+      const caller = await resolveCaller(request, env);
+      if (!caller) return unauthorizedResponse(env);
+      return makeMcpHandler(env, caller)(request, env, ctx);
+    }
+
+    if (url.pathname === "/") {
+      return new Response("Stockroom MCP step-05 — sign in at POST /auth/signin", { status: 200 });
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+} satisfies ExportedHandler<Env>;

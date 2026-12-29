@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { font: 14px system-ui; margin: 0; padding: 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; padding: 8px; border-bottom: 2px solid #ddd; color: #666; font-size: 12px; text-transform: uppercase; }
+  td { padding: 8px; border-bottom: 1px solid #eee; }
+  tr:hover td { background: #f9f9f9; }
+  .summary { color: #666; font-size: 13px; margin-bottom: 12px; }
+  .empty { text-align: center; padding: 24px; color: #999; }
+</style>
+<div class="summary" id="summary">Loading orders…</div>
+<table>
+  <thead><tr>
+    <th>Order ID</th><th>Customer</th><th>Date</th><th>Items</th><th>Total</th>
+  </tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script type="module">
+/*__EXT_APPS_BUNDLE__*/
+const { App } = globalThis.ExtApps;
+(async () => {
+  const app = new App({ name: "OrdersTable", version: "1.0.0" }, {});
+  app.ontoolresult = ({ content }) => {
+    const text = content[0].text;
+    const jsonStart = text.indexOf("\n\n") + 2;
+    const data = JSON.parse(text.slice(jsonStart));
+    document.getElementById("summary").textContent = data.summary ?? "";
+    const tbody = document.getElementById("rows");
+    if (!data.orders || data.orders.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">No orders found.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = data.orders.map(o => `
+      <tr>
+        <td>${o.order_id}</td>
+        <td>${o.customer_name}</td>
+        <td>${o.order_date}</td>
+        <td>${o.item_count}</td>
+        <td>$${Number(o.total).toFixed(2)}</td>
+      </tr>`).join("");
+  };
+  await app.connect();
+})();
+</script>

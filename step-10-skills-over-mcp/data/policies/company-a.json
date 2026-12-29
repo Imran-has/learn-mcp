@@ -1,0 +1,35 @@
+{
+  "org_id": "COMPANY_A_ORG_ID",
+  "documents": [
+    {
+      "name": "discount-policy",
+      "rules": [
+        "Rule 1: Standard customers receive a maximum discount of 10% on all orders.",
+        "Rule 2: Premium customers receive a maximum discount of 20% on all orders.",
+        "Rule 3: New customers in their first 90 days receive no discount.",
+        "Rule 4: Discounts cannot be combined with promotional pricing.",
+        "Rule 5: All discounts require manager approval above 5%."
+      ]
+    },
+    {
+      "name": "returns-policy",
+      "rules": [
+        "Rule 1: Items may be returned within 30 days of delivery.",
+        "Rule 2: Opened items are not eligible for return.",
+        "Rule 3: Damaged items must be reported within 48 hours of delivery.",
+        "Rule 4: Refunds are processed within 5 business days.",
+        "Rule 5: Return shipping costs are borne by the customer."
+      ]
+    },
+    {
+      "name": "credit-terms",
+      "rules": [
+        "Rule 1: Standard payment terms are net-30.",
+        "Rule 2: Early payment discount of 2% applies if paid within 10 days.",
+        "Rule 3: Accounts overdue by more than 60 days are placed on credit hold.",
+        "Rule 4: Credit limits are reviewed annually.",
+        "Rule 5: New accounts require prepayment for the first three orders."
+      ]
+    }
+  ]
+}

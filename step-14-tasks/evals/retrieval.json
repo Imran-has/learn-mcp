@@ -1,0 +1,88 @@
+{
+  "questions": [
+    {
+      "company": "a",
+      "question": "My best customer is a premium account — how big a discount can I offer them?",
+      "expected_document": "discount-policy",
+      "expected_line": 2,
+      "abstain": false
+    },
+    {
+      "company": "a",
+      "question": "A customer signed up last month and wants a deal — can I knock anything off the price?",
+      "expected_document": "discount-policy",
+      "expected_line": 3,
+      "abstain": false
+    },
+    {
+      "company": "a",
+      "question": "The customer says the box arrived crushed — how long do they have to let us know?",
+      "expected_document": "returns-policy",
+      "expected_line": 3,
+      "abstain": false
+    },
+    {
+      "company": "a",
+      "question": "A customer wants to return something they already opened — is that allowed?",
+      "expected_document": "returns-policy",
+      "expected_line": 2,
+      "abstain": false
+    },
+    {
+      "company": "a",
+      "question": "A new account wants to buy on credit — do we need payment upfront?",
+      "expected_document": "credit-terms",
+      "expected_line": 5,
+      "abstain": false
+    },
+    {
+      "company": "a",
+      "question": "What is our policy on accepting competitor price-match requests?",
+      "expected_document": null,
+      "expected_line": null,
+      "abstain": true
+    },
+    {
+      "company": "b",
+      "question": "I want to give a standard customer a 10% discount — is that within policy?",
+      "expected_document": "discount-policy",
+      "expected_line": 1,
+      "abstain": false
+    },
+    {
+      "company": "b",
+      "question": "Can I stack a promotional offer on top of the volume discount for a big order?",
+      "expected_document": "discount-policy",
+      "expected_line": 4,
+      "abstain": false
+    },
+    {
+      "company": "b",
+      "question": "A customer bought something two weeks ago and now wants to send it back — are we still within the return window?",
+      "expected_document": "returns-policy",
+      "expected_line": 1,
+      "abstain": false
+    },
+    {
+      "company": "b",
+      "question": "How quickly do we process a refund once we accept the return?",
+      "expected_document": "returns-policy",
+      "expected_line": 4,
+      "abstain": false
+    },
+    {
+      "company": "b",
+      "question": "An account has been overdue for two months — what happens to their credit?",
+      "expected_document": "credit-terms",
+      "expected_line": 3,
+      "abstain": false
+    },
+    {
+      "company": "b",
+      "question": "Do we offer extended warranties on any of our products?",
+      "expected_document": null,
+      "expected_line": null,
+      "abstain": true
+    }
+  ]
+}

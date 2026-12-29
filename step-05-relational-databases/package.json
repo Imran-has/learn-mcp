@@ -1,0 +1,33 @@
+{
+  "name": "learn-mcp-step-05",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "wrangler types && tsc",
+    "migrate": "node --env-file=.dev.vars --experimental-strip-types db/migrate.ts",
+    "test": "echo \"No tests yet\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@neondatabase/serverless": "^1.2.2",
+    "agents": "^0.34.1",
+    "better-auth": "^1.7.30",
+    "drizzle-orm": "^0.45.4",
+    "jose": "^6.3.1",
+    "unenv": "^2.0.0-rc.24",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.8.0",
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
+    "typescript": "^7.0.0",
+    "vitest": "^3.0.0",
+    "wrangler": "^4.175.0"
+  }
+}
