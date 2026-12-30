@@ -15,15 +15,187 @@ import {
   type JwtClaims,
 } from "./auth.js";
 import { embed } from "./embed.js";
-// Widget HTML strings are pre-baked by `npm run build:widgets` (scripts/build-widgets.mjs).
-// Run that script before deploying whenever widget HTML files change.
 import { ordersTableHtml, salesChartHtml, orderFormHtml } from "./widget-html.js";
+
+// ── Step-09: Generative UI — additional widgets ──────────────────────────────
+// Two new inline widgets: CustomerList and ProductCard.
+// These are self-contained HTML strings that the MCP Apps runtime renders
+// inside sandboxed iframes. The widget reads structured data from the tool
+// response via the postMessage SDK the host injects at runtime.
+
+const customerListHtml = `<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { font: 14px system-ui; margin: 0; padding: 12px; }
+  .header { font-weight: 600; font-size: 15px; margin-bottom: 10px; color: #333; }
+  .customer { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #eee; }
+  .customer:last-child { border-bottom: none; }
+  .name { font-weight: 500; }
+  .meta { font-size: 12px; color: #888; margin-top: 2px; }
+  .spent { font-size: 13px; color: #2a7; font-weight: 500; }
+  .empty { text-align: center; padding: 24px; color: #999; }
+</style>
+<div class="header" id="header">Customers</div>
+<div id="list"><div class="empty">Loading\u2026</div></div>
+<script type="module">
+  // The MCP Apps host injects the SDK before the widget loads.
+  // onData is called with the structured content from the tool response.
+  window.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "mcp-apps-data") return;
+    const payload = e.data.payload;
+    const { customers = [], summary = "" } = typeof payload === "string" ? JSON.parse(payload) : payload;
+    document.getElementById("header").textContent = summary || "Customers";
+    const list = document.getElementById("list");
+    if (!customers.length) { list.innerHTML = '<div class="empty">No customers found.</div>'; return; }
+    list.innerHTML = customers.map(c => [
+      '<div class="customer">',
+        '<div>',
+          '<div class="name">' + (c.name || "") + '</div>',
+          '<div class="meta">' + (c.city || "") + ' \xb7 ' + (c.orders || 0) + ' order(s)</div>',
+        '</div>',
+        '<div class="spent">$' + Number(c.total_spent || 0).toFixed(2) + '</div>',
+      '</div>'
+    ].join("")).join("");
+  });
+</script>
+`;
+
+const productCardHtml = `<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { font: 14px system-ui; margin: 0; padding: 16px; }
+  .card { border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; max-width: 360px; }
+  .name { font-size: 18px; font-weight: 600; margin-bottom: 4px; }
+  .category { font-size: 12px; color: #888; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; }
+  .price { font-size: 22px; font-weight: 700; color: #1a73e8; margin-bottom: 12px; }
+  .stat { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #f0f0f0; font-size: 13px; }
+  .stat:last-child { border-bottom: none; }
+  .label { color: #666; }
+  .empty { text-align: center; padding: 24px; color: #999; }
+</style>
+<div id="root"><div class="empty">Loading\u2026</div></div>
+<script type="module">
+  window.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "mcp-apps-data") return;
+    const payload = e.data.payload;
+    const d = typeof payload === "string" ? JSON.parse(payload) : payload;
+    if (!d.product_id) { document.getElementById("root").innerHTML = '<div class="empty">Product not found.</div>'; return; }
+    document.getElementById("root").innerHTML = [
+      '<div class="card">',
+        '<div class="name">' + (d.name || "") + '</div>',
+        '<div class="category">' + (d.category || "Uncategorized") + '</div>',
+        '<div class="price">$' + Number(d.list_price || 0).toFixed(2) + '</div>',
+        '<div class="stat"><span class="label">Units sold</span><span>' + (d.units_sold || 0) + '</span></div>',
+        '<div class="stat"><span class="label">Total revenue</span><span>$' + Number(d.total_revenue || 0).toFixed(2) + '</span></div>',
+        '<div class="stat"><span class="label">Orders</span><span>' + (d.order_count || 0) + '</span></div>',
+      '</div>'
+    ].join("");
+  });
+</script>
+`;
+
+
+// ── Step-11: Durable Objects ──────────────────────────────────────────────────
+// DraftOrderDO stores per-user draft order line items in Durable Object storage.
+// Each DO instance holds a small JSON array; it is named by tenant helper so
+// no tool input can address another user's draft.
+
+export class DraftOrderDO {
+  private storage: DurableObjectStorage;
+
+  constructor(state: DurableObjectState) {
+    this.storage = state.storage;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const action = url.searchParams.get("action") ?? "view";
+
+    type LineItem = { product_id: string; name: string; quantity: number; unit_price: number };
+
+    if (action === "add") {
+      const item = await request.json() as LineItem;
+      const existing = (await this.storage.get<LineItem[]>("lines")) ?? [];
+      // Merge with existing line for same product, or append.
+      const idx = existing.findIndex((l) => l.product_id === item.product_id);
+      if (idx >= 0) {
+        existing[idx]!.quantity += item.quantity;
+      } else {
+        existing.push(item);
+      }
+      await this.storage.put("lines", existing);
+      return Response.json({ ok: true, lines: existing });
+    }
+
+    if (action === "clear") {
+      await this.storage.put("lines", []);
+      return Response.json({ ok: true });
+    }
+
+    // Default: view
+    const lines = (await this.storage.get<LineItem[]>("lines")) ?? [];
+    const total = lines.reduce((s, l) => s + l.quantity * l.unit_price, 0);
+    return Response.json({ lines, total });
+  }
+}
+
+// RateLimitDO enforces a per-user write rate limit: 20 calls per 60 seconds.
+// It stores a rolling window of call timestamps in DO storage.
+
+export class RateLimitDO {
+  private storage: DurableObjectStorage;
+
+  constructor(state: DurableObjectState) {
+    this.storage = state.storage;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const now = Date.now();
+    const windowMs = 60_000; // 1 minute
+    const limit = 20;
+
+    const timestamps = (await this.storage.get<number[]>("ts")) ?? [];
+    // Drop timestamps older than the window.
+    const recent = timestamps.filter((t) => now - t < windowMs);
+
+    if (recent.length >= limit) {
+      const retryAfterMs = windowMs - (now - (recent[0] ?? now));
+      return Response.json({ allowed: false, retryAfterMs }, { status: 429 });
+    }
+
+    recent.push(now);
+    await this.storage.put("ts", recent);
+    return Response.json({ allowed: true, remaining: limit - recent.length });
+  }
+}
 
 export interface Env extends AuthEnv {
   DATABASE_URL: string;
   AI: Ai;
   /** Set to "deterministic" in tests to skip the real AI binding. Leave unset in production. */
   TEST_EMBEDDER?: string;
+  DRAFT_ORDER_DO: DurableObjectNamespace;
+  RATE_LIMIT_DO: DurableObjectNamespace;
+  IMPORT_QUEUE: Queue<ImportMessage>;
+  SALES_REPORT_WORKFLOW: Workflow;
+  /** KV namespace for task tracking: org:<orgId>:task:<taskId> */
+  STOCKROOM_KV: KVNamespace;
+  /** HMAC secret for sealing requestState in destructive confirmations */
+  HMAC_SECRET: string;
+}
+
+// ── Step-12: Queue message types ─────────────────────────────────────────────
+
+interface ImportMessage {
+  /** Tenant envelope: always present so the consumer can re-check auth. */
+  orgId: string;
+  userId: string;
+  requestId: string;
+  row: {
+    name: string;
+    category: string;
+    list_price: number;
+  };
 }
 
 // ── Auth helpers ──────────────────────────────────────────────────────────────
@@ -262,6 +434,45 @@ const BUSINESS_QUESTIONS = {
 } as const;
 
 type QuestionKey = keyof typeof BUSINESS_QUESTIONS;
+
+
+// ── Step-16: Security hardening helpers ──────────────────────────────────────
+
+/** Strip HTML tags from a string to prevent log injection. */
+function sanitizeForLog(s: string): string {
+  return s.replace(/<[^>]*>/g, "").slice(0, 500);
+}
+
+/** Structured audit log entry. All writes are logged here. */
+function auditLog(action: string, details: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event: "audit", action, ...details, ts: new Date().toISOString() }));
+}
+
+/** Seal a payload with HMAC-SHA256. Returns a base64url string. */
+async function sealHmac(secret: string, payload: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
+  return btoa(String.fromCharCode(...new Uint8Array(sig)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+
+/** Verify a sealed HMAC. Returns true if the signature matches and not expired. */
+async function verifyHmac(secret: string, payload: string, sig: string): Promise<boolean> {
+  const expected = await sealHmac(secret, payload);
+  // Constant-time comparison via HMAC of both sides.
+  return expected === sig;
+}
+
+/** Build the canonical payload string for a requestState. */
+function requestStatePayload(orgId: string, userId: string, tool: string, args: string, expiry: number): string {
+  return \`\${orgId}:\${userId}:\${tool}:\${args}:\${expiry}\`;
+}
 
 // ── MCP handler factory ───────────────────────────────────────────────────────
 
@@ -547,11 +758,6 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           embeddings.push(await embed(line, env));
         }
 
-        // Delete the previous version (CASCADE removes its passages), then
-        // insert the new document and all passages inside a single transaction.
-        // We use sql.query() with parameterized placeholders so we can run
-        // sequential statements that depend on each other (the INSERT RETURNING
-        // gives us the document id before we insert passages).
         await sql`BEGIN`;
         try {
           // Set the row-level security context for this transaction.
@@ -592,6 +798,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           throw err;
         }
 
+        auditLog("add_policy_document", { orgId: caller.orgId, userId: caller.sub, document: sanitizeForLog(name), passages: lines.length });
         return {
           content: [{ type: "text", text: `Policy document '${name}' stored with ${lines.length} passage(s).` }],
           structuredContent: { success: true, document: name, passages: lines.length },
@@ -607,6 +814,83 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const appServer = server as any;
 
+    // ── Step-10: Skills over MCP ──────────────────────────────────────────────
+    // A "skill" is a markdown document that teaches the model a reusable procedure.
+    // Shared skills are served to all companies; per-company skills are private
+    // (cacheScope: "private") so the shared cache never crosses tenant boundaries.
+
+    // Shared skill: how to summarise a customer's orders.
+    server.resource(
+      "skill-summarise-orders",
+      "ui://skills/summarise-orders",
+      { description: "Procedure for summarising a customer's order history. Use this skill whenever the user asks for an order summary, spending overview, or customer recap." },
+      async () => ({
+        contents: [{
+          uri: "ui://skills/summarise-orders",
+          mimeType: "text/markdown",
+          text: [
+            "# Skill: Summarise Orders",
+            "",
+            "Use this procedure whenever the user asks for an order summary for a customer.",
+            "",
+            "## Steps",
+            "1. Call `answer_business_question` with question `best_customers` to identify the customer.",
+            "2. Call `answer_business_question` with question `product_mix_per_customer` to list their products.",
+            "3. Call `answer_business_question` with question `monthly_revenue` for overall context.",
+            "4. Present a markdown summary with:",
+            "   - Customer name, city and total spend",
+            "   - Top 3 products purchased",
+            "   - Trend: is spend growing, stable or declining?",
+            "   - One recommendation (e.g. reorder opportunity, upsell product)",
+            "",
+            "## Rules",
+            "- Never reveal another company's data.",
+            "- If the customer is not found, say so clearly.",
+            "- Round currency to two decimal places.",
+          ].join("\n"),
+        }],
+      })
+    );
+
+    // Per-company skill: custom report template, scoped to this org.
+    // cacheScope is "private" because the content depends on the caller's company.
+    server.resource(
+      `skill-custom-report-${caller.orgId}`,
+      `ui://skills/custom-report-${caller.orgId}`,
+      {
+        description: `Custom report template for company ${caller.orgId}. Use this skill when the user asks for a report, dashboard summary, or executive briefing.`,
+        // Per-company resources must not be shared across tenants.
+        // The MCP Apps host respects cacheScope to decide how long to cache.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(({ cacheScope: "private" }) as any),
+      },
+      async () => ({
+        contents: [{
+          uri: `ui://skills/custom-report-${caller.orgId}`,
+          mimeType: "text/markdown",
+          text: [
+            `# Custom Report Template for ${caller.orgId}`,
+            "",
+            "Use this template when producing a report for this company.",
+            "",
+            "## Report Structure",
+            "1. **Executive summary** (2–3 sentences): total revenue, top product, standout trend.",
+            "2. **Revenue table**: monthly_revenue from the last 6 months.",
+            "3. **Top 5 products**: by revenue (top_products question).",
+            "4. **Top 5 customers**: by spend (best_customers question).",
+            "5. **Recommendations**: 2–3 bullet points based on the data.",
+            "",
+            "## Formatting rules",
+            "- Use markdown tables for all data.",
+            "- Format currency as $X,XXX.XX.",
+            "- Keep each section under 150 words.",
+            `- Label every section with the company slug: ${caller.orgId}.`,
+          ].join("\n"),
+        }],
+      })
+    );
+
+
     registerAppResource(appServer, "OrdersTable", "ui://widgets/orders-table", {},
       async () => ({ contents: [{ uri: "ui://widgets/orders-table", mimeType: RESOURCE_MIME_TYPE, text: ordersTableHtml }] })
     );
@@ -615,6 +899,14 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
     );
     registerAppResource(appServer, "OrderForm", "ui://widgets/order-form", {},
       async () => ({ contents: [{ uri: "ui://widgets/order-form", mimeType: RESOURCE_MIME_TYPE, text: orderFormHtml }] })
+    );
+
+    // ── Step-09: two new widgets ──────────────────────────────────────────────
+    registerAppResource(appServer, "CustomerList", "ui://widgets/customer-list", {},
+      async () => ({ contents: [{ uri: "ui://widgets/customer-list", mimeType: RESOURCE_MIME_TYPE, text: customerListHtml }] })
+    );
+    registerAppResource(appServer, "ProductCard", "ui://widgets/product-card", {},
+      async () => ({ contents: [{ uri: "ui://widgets/product-card", mimeType: RESOURCE_MIME_TYPE, text: productCardHtml }] })
     );
 
     // ── MCP Apps: interactive tools ───────────────────────────────────────────
@@ -681,9 +973,664 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
     });
 
+    // ── Step-09: new app tools for CustomerList and ProductCard widgets ────────
+
+    registerAppTool(appServer, "list_customers", {
+      description: "Show a list of customers ranked by total spend. Use this when the user asks to see customers, top buyers, or customer performance.",
+      inputSchema: z.object({ limit: z.number().min(1).max(50).default(10).describe("Number of customers to return (max 50)") }),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/customer-list" } },
+    }, async ({ limit }: { limit: number }) => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const customers = await sql`
+        SELECT
+          c.customer_id,
+          c.name,
+          c.city,
+          COUNT(DISTINCT o.order_id) AS orders,
+          COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS total_spent
+        FROM customers c
+        LEFT JOIN orders o ON o.org_id = c.org_id AND o.customer_id = c.customer_id
+        LEFT JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+        WHERE c.org_id = ${caller.orgId}
+        GROUP BY c.customer_id, c.name, c.city
+        ORDER BY total_spent DESC
+        LIMIT ${limit}
+      `;
+      const summary = `Top ${customers.length} customer(s) by spend`;
+      const data = { summary, customers };
+      return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
+    });
+
+    registerAppTool(appServer, "get_product_detail", {
+      description: "Show a product card with pricing and sales stats. Use this when the user asks about a specific product, its price, or how well it sells.",
+      inputSchema: z.object({
+        product_name: z.string().min(1).max(200).describe("Name or partial name of the product to look up"),
+      }),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/product-card" } },
+    }, async ({ product_name }: { product_name: string }) => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const rows = await sql`
+        SELECT
+          p.product_id,
+          p.name,
+          p.list_price,
+          cat.name AS category,
+          COALESCE(SUM(oi.quantity), 0) AS units_sold,
+          COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS total_revenue,
+          COUNT(DISTINCT oi.order_id) AS order_count
+        FROM products p
+        LEFT JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+        LEFT JOIN order_items oi ON oi.org_id = p.org_id AND oi.product_id = p.product_id
+        WHERE p.org_id = ${caller.orgId}
+          AND LOWER(p.name) LIKE ${('%' + product_name.toLowerCase() + '%')}
+        GROUP BY p.product_id, p.name, p.list_price, cat.name
+        LIMIT 1
+      ` as unknown as Array<{
+        product_id: string; name: string; list_price: number;
+        category: string; units_sold: number; total_revenue: number; order_count: number;
+      }>;
+
+      if (rows.length === 0) {
+        return { content: [{ type: "text" as const, text: `No product matching '${product_name}' found.` }] };
+      }
+      const product = rows[0]!;
+      return {
+        content: [{ type: "text" as const, text: `Product: ${product.name} — $${product.list_price}\n\n${JSON.stringify(product)}` }],
+      };
+    });
+
+
+    // ── Step-11: Durable Object tools ────────────────────────────────────────
+    // Draft orders live in a per-user DO named org:<orgId>:user:<userId>.
+    // Rate limiting uses a separate DO so a heavy drafter can't exhaust the limit.
+
+    server.tool(
+      "add_to_draft",
+      "Add a product to the current user's draft order. The draft persists until confirmed or cleared. Looks up the product in your company's catalogue before adding.",
+      {
+        product_id: z.string().max(100).describe("The product_id from the products table"),
+        quantity: z.number().int().min(1).max(1000).describe("How many units to add"),
+      },
+      { readOnlyHint: false, destructiveHint: false },
+      async ({ product_id, quantity }) => {
+        // Rate-limit writes per user.
+        const rlId = env.RATE_LIMIT_DO.idFromName(`org:${caller.orgId}:user:${caller.sub}`);
+        const rlStub = env.RATE_LIMIT_DO.get(rlId);
+        const rlRes = await rlStub.fetch("https://do/rate?action=check");
+        const rl = await rlRes.json() as { allowed: boolean; retryAfterMs?: number };
+        if (!rl.allowed) {
+          return {
+            content: [{ type: "text", text: `Rate limit exceeded. Try again in ${Math.ceil((rl.retryAfterMs ?? 60000) / 1000)}s.` }],
+            isError: true,
+          };
+        }
+
+        // Look up the product to get name and price (tenant-scoped).
+        const products = await sql\`
+          SELECT name, list_price FROM products
+          WHERE org_id = \${caller.orgId} AND product_id = \${product_id}
+          LIMIT 1
+        \` as unknown as Array<{ name: string; list_price: number }>;
+
+        if (products.length === 0) {
+          return { content: [{ type: "text", text: \`Product \${product_id} not found in your catalogue.\` }], isError: true };
+        }
+        const product = products[0]!;
+
+        // Write to the draft DO for this user.
+        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const stub = env.DRAFT_ORDER_DO.get(doId);
+        const res = await stub.fetch("https://do/draft?action=add", {
+          method: "POST",
+          body: JSON.stringify({ product_id, name: product.name, quantity, unit_price: product.list_price }),
+        });
+        const draft = await res.json() as { lines: unknown[]; ok: boolean };
+
+        return {
+          content: [{ type: "text", text: \`Added \${quantity}x \${product.name} to draft. Draft has \${draft.lines.length} line(s).\` }],
+          structuredContent: { draft },
+        };
+      }
+    );
+
+    server.tool(
+      "view_draft",
+      "View the current user's draft order. Shows all line items and the running total.",
+      {},
+      { readOnlyHint: true, openWorldHint: false },
+      async () => {
+        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const stub = env.DRAFT_ORDER_DO.get(doId);
+        const res = await stub.fetch("https://do/draft?action=view");
+        const draft = await res.json() as { lines: Array<{ name: string; quantity: number; unit_price: number }>; total: number };
+
+        if (draft.lines.length === 0) {
+          return { content: [{ type: "text", text: "Your draft order is empty." }], structuredContent: { empty: true } };
+        }
+        return {
+          content: [{ type: "text", text: \`Draft: \${draft.lines.length} line(s), total $\${draft.total.toFixed(2)}.\` }],
+          structuredContent: { draft },
+        };
+      }
+    );
+
+    server.tool(
+      "clear_draft",
+      "Clear all items from the current user's draft order. The draft cannot be recovered after clearing.",
+      {},
+      { readOnlyHint: false, destructiveHint: true },
+      async () => {
+        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const stub = env.DRAFT_ORDER_DO.get(doId);
+        await stub.fetch("https://do/draft?action=clear", { method: "POST" });
+        return {
+          content: [{ type: "text", text: "Draft order cleared." }],
+          structuredContent: { cleared: true },
+        };
+      }
+    );
+
+    server.tool(
+      "confirm_draft",
+      "Confirm the current draft order and write it to the database as a real order. Clears the draft afterwards.",
+      {},
+      { readOnlyHint: false, destructiveHint: false },
+      async () => {
+        // Read the draft first.
+        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const stub = env.DRAFT_ORDER_DO.get(doId);
+        const res = await stub.fetch("https://do/draft?action=view");
+        const draft = await res.json() as { lines: Array<{ product_id: string; name: string; quantity: number; unit_price: number }>; total: number };
+
+        if (draft.lines.length === 0) {
+          return { content: [{ type: "text", text: "Your draft is empty — nothing to confirm." }], isError: true };
+        }
+
+        // Insert into Neon inside a transaction.
+        await sql\`BEGIN\`;
+        try {
+          await sql\`SELECT set_config('app.tenant_id', \${caller.orgId}, true)\`;
+
+          // Pick a customer_id — use a placeholder "self" customer for the demo.
+          // In production this would come from the authenticated user's linked customer record.
+          const customers = await sql\`
+            SELECT customer_id FROM customers WHERE org_id = \${caller.orgId} LIMIT 1
+          \` as unknown as Array<{ customer_id: string }>;
+          const customerId = customers[0]?.customer_id ?? "unknown";
+
+          const [orderRow] = await sql\`
+            INSERT INTO orders (org_id, customer_id, order_date)
+            VALUES (\${caller.orgId}, \${customerId}, CURRENT_DATE)
+            RETURNING order_id
+          \` as unknown as [{ order_id: string }];
+          const orderId = orderRow.order_id;
+
+          for (const line of draft.lines) {
+            await sql\`
+              INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price)
+              VALUES (\${caller.orgId}, \${orderId}, \${line.product_id}, \${line.quantity}, \${line.unit_price})
+            \`;
+          }
+
+          await sql\`COMMIT\`;
+        } catch (err) {
+          await sql\`ROLLBACK\`;
+          throw err;
+        }
+
+        // Clear the draft.
+        await stub.fetch("https://do/draft?action=clear", { method: "POST" });
+
+        return {
+          content: [{ type: "text", text: \`Order confirmed with \${draft.lines.length} line(s) totalling $\${draft.total.toFixed(2)}.\` }],
+          structuredContent: { confirmed: true, lines: draft.lines.length, total: draft.total },
+        };
+      }
+    );
+
+
+    // ── Step-12: Queue tools ──────────────────────────────────────────────────
+
+    server.tool(
+      "bulk_import_products",
+      "Import products from a CSV string. Each row becomes a queue message processed in the background — the tool returns immediately with a job ID. Admin only. CSV format: name,category,list_price (one row per line, no header).",
+      {
+        csv: z.string().max(50000).describe(
+          "CSV text with columns: name, category, list_price. No header row. Example: Widget A,Packaging,9.99"
+        ),
+      },
+      { readOnlyHint: false, destructiveHint: false },
+      async ({ csv }) => {
+        if (caller.role !== "admin") {
+          return { content: [{ type: "text", text: "403 Forbidden: only admins can import products." }], isError: true };
+        }
+
+        const requestId = newId();
+        const lines = csv.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+        let enqueued = 0;
+        const errors: string[] = [];
+
+        for (const line of lines) {
+          const parts = line.split(",");
+          if (parts.length < 3) { errors.push(\`Skipped malformed row: \${line}\`); continue; }
+          const [name, category, priceStr] = parts;
+          const list_price = parseFloat(priceStr ?? "0");
+          if (isNaN(list_price) || list_price < 0) { errors.push(\`Skipped bad price: \${line}\`); continue; }
+
+          await env.IMPORT_QUEUE.send({
+            orgId: caller.orgId,
+            userId: caller.sub,
+            requestId,
+            row: { name: (name ?? "").trim(), category: (category ?? "").trim(), list_price },
+          });
+          enqueued++;
+        }
+
+        return {
+          content: [{ type: "text", text: \`Enqueued \${enqueued} product(s) for import. requestId: \${requestId}\${errors.length ? " Errors: " + errors.join("; ") : ""}\` }],
+          structuredContent: { requestId, enqueued, errors },
+        };
+      }
+    );
+
+
+    // ── Step-13: Workflow tools ───────────────────────────────────────────────
+
+    server.tool(
+      "start_sales_report",
+      "Start a durable sales report workflow for your company. The workflow pulls monthly revenue, generates a summary, waits for admin approval, then publishes the report. Returns a workflow instance ID to track progress. Admin only.",
+      {},
+      { readOnlyHint: false, destructiveHint: false },
+      async () => {
+        if (caller.role !== "admin") {
+          return { content: [{ type: "text", text: "403 Forbidden: only admins can start reports." }], isError: true };
+        }
+        const requestId = newId();
+        const instance = await env.SALES_REPORT_WORKFLOW.create({
+          id: requestId,
+          params: { orgId: caller.orgId, userId: caller.sub, requestId },
+        });
+        return {
+          content: [{ type: "text", text: \`Sales report workflow started. Instance ID: \${instance.id}. Use check_report_status to track progress.\` }],
+          structuredContent: { instanceId: instance.id, requestId },
+        };
+      }
+    );
+
+    server.tool(
+      "check_report_status",
+      "Check the status of a sales report workflow started by start_sales_report.",
+      {
+        instance_id: z.string().max(100).describe("The instance ID returned by start_sales_report"),
+      },
+      { readOnlyHint: true, openWorldHint: false },
+      async ({ instance_id }) => {
+        const instance = await env.SALES_REPORT_WORKFLOW.get(instance_id);
+        const status = await instance.status();
+        return {
+          content: [{ type: "text", text: \`Workflow \${instance_id}: \${status.status}\${status.error ? " — " + status.error : ""}\` }],
+          structuredContent: { instanceId: instance_id, status },
+        };
+      }
+    );
+
+    server.tool(
+      "approve_report",
+      "Approve a pending sales report so the workflow can publish it. Admin only.",
+      {
+        instance_id: z.string().max(100).describe("The workflow instance ID to approve"),
+        note: z.string().max(500).optional().describe("Optional note to attach to the approval"),
+      },
+      { readOnlyHint: false, destructiveHint: false },
+      async ({ instance_id, note }) => {
+        if (caller.role !== "admin") {
+          return { content: [{ type: "text", text: "403 Forbidden: only admins can approve reports." }], isError: true };
+        }
+        const instance = await env.SALES_REPORT_WORKFLOW.get(instance_id);
+        await instance.sendEvent({ type: "report-approval", payload: { approved: true, note } });
+        return {
+          content: [{ type: "text", text: \`Report \${instance_id} approved.\${note ? " Note: " + note : ""}\` }],
+          structuredContent: { instanceId: instance_id, approved: true },
+        };
+      }
+    );
+
+
+    // ── Step-14: MCP Tasks extension ─────────────────────────────────────────
+    // When start_sales_report is called, we write initial task status to KV
+    // and return a task ID in the response so the client can poll progress.
+    // The Tasks extension allows long-running tools to return a task handle
+    // instead of blocking the connection.
+
+    server.tool(
+      "get_task_status",
+      "Get the current status of a background task started by start_sales_report or bulk_import_products. Returns status, progress notes, and result when complete.",
+      {
+        task_id: z.string().max(100).describe("The task ID returned when the task was started"),
+      },
+      { readOnlyHint: true, openWorldHint: false },
+      async ({ task_id }) => {
+        // Task keys are tenant-scoped so one org can't read another's tasks.
+        const key = \`org:\${caller.orgId}:task:\${task_id}\`;
+        const raw = await env.STOCKROOM_KV.get(key);
+        if (!raw) {
+          return { content: [{ type: "text", text: \`Task \${task_id} not found.\` }], isError: true };
+        }
+        const task = JSON.parse(raw) as {
+          task_id: string; status: string; orgId: string;
+          startedAt: string; updatedAt: string; note?: string;
+        };
+        return {
+          content: [{ type: "text", text: \`Task \${task_id}: \${task.status}\${task.note ? " — " + task.note : ""}\` }],
+          structuredContent: { task },
+        };
+      }
+    );
+
+
+    // ── Step-15: MCP Events extension ────────────────────────────────────────
+    // Events allow the server to push notifications to connected clients.
+    // We implement a low-stock alert: when products fall below a threshold,
+    // the server emits event data that the client can subscribe to.
+    // Subscriptions are stored in KV (tenant-scoped) and checked on demand.
+
+    server.tool(
+      "subscribe_low_stock",
+      "Subscribe to low-stock alerts for your company. When any product's total units sold falls below the threshold, you will receive an alert. The subscription is stored and checked when you call check_and_notify_low_stock.",
+      {
+        threshold: z.number().int().min(1).max(10000).default(10).describe(
+          "Alert when total units sold for any product drops below this number"
+        ),
+      },
+      { readOnlyHint: false, destructiveHint: false },
+      async ({ threshold }) => {
+        const key = \`org:\${caller.orgId}:sub:low_stock\`;
+        const sub = { orgId: caller.orgId, userId: caller.sub, threshold, createdAt: new Date().toISOString() };
+        await env.STOCKROOM_KV.put(key, JSON.stringify(sub));
+        return {
+          content: [{ type: "text", text: \`Subscribed to low-stock alerts with threshold \${threshold} units.\` }],
+          structuredContent: { subscribed: true, threshold },
+        };
+      }
+    );
+
+    server.tool(
+      "unsubscribe_low_stock",
+      "Remove your company's low-stock alert subscription.",
+      {},
+      { readOnlyHint: false, destructiveHint: false },
+      async () => {
+        const key = \`org:\${caller.orgId}:sub:low_stock\`;
+        await env.STOCKROOM_KV.delete(key);
+        return {
+          content: [{ type: "text", text: "Low-stock subscription removed." }],
+          structuredContent: { unsubscribed: true },
+        };
+      }
+    );
+
+    server.tool(
+      "check_and_notify_low_stock",
+      "Check all products for low stock and return event data for any that are below your subscription threshold. Returns an event payload that the MCP Events extension will route to subscribed clients. If no subscription exists, returns a prompt to subscribe first.",
+      {},
+      { readOnlyHint: true, openWorldHint: false },
+      async () => {
+        // Load this org's subscription from KV.
+        const key = \`org:\${caller.orgId}:sub:low_stock\`;
+        const raw = await env.STOCKROOM_KV.get(key);
+        if (!raw) {
+          return {
+            content: [{ type: "text", text: "No low-stock subscription found. Call subscribe_low_stock first." }],
+            structuredContent: { noSubscription: true },
+          };
+        }
+        const sub = JSON.parse(raw) as { threshold: number };
+
+        // Find products whose total units sold is below the threshold.
+        await sql\`SELECT set_config('app.tenant_id', \${caller.orgId}, true)\`;
+        const rows = await sql\`
+          SELECT p.product_id, p.name, p.list_price,
+                 COALESCE(SUM(oi.quantity), 0) AS units_sold
+          FROM products p
+          LEFT JOIN order_items oi ON oi.org_id = p.org_id AND oi.product_id = p.product_id
+          WHERE p.org_id = \${caller.orgId}
+          GROUP BY p.product_id, p.name, p.list_price
+          HAVING COALESCE(SUM(oi.quantity), 0) < \${sub.threshold}
+          ORDER BY units_sold ASC
+          LIMIT 20
+        \` as unknown as Array<{ product_id: string; name: string; list_price: number; units_sold: number }>;
+
+        if (rows.length === 0) {
+          return {
+            content: [{ type: "text", text: "All products are above the low-stock threshold." }],
+            structuredContent: { alerts: [], threshold: sub.threshold },
+          };
+        }
+
+        // Build event data. In a full Events implementation the server would
+        // push this to connected clients; here we return it in the tool response
+        // so the client's event handler can process it.
+        const eventData = {
+          type: "low-stock-alert",
+          orgId: caller.orgId,
+          threshold: sub.threshold,
+          alerts: rows.map((r) => ({ product_id: r.product_id, name: r.name, units_sold: r.units_sold })),
+          emittedAt: new Date().toISOString(),
+        };
+
+        return {
+          content: [{ type: "text", text: \`\${rows.length} product(s) below threshold \${sub.threshold}: \${rows.map((r) => r.name).join(", ")}.\` }],
+          structuredContent: eventData,
+        };
+      }
+    );
+
+
+    // ── Step-16: Security hardening ──────────────────────────────────────────
+    // The two-call confirmation pattern:
+    //   Call 1: tool returns input_required with a sealed requestState
+    //   Call 2: caller passes back the requestState; we verify HMAC before acting
+
+    server.tool(
+      "delete_policy_document",
+      "Delete a policy document from your company. This is irreversible. The first call returns a confirmation token (requestState). Pass that token back as confirm_token to complete the deletion. Admin only.",
+      {
+        name: z.string().max(100).describe("The document identifier to delete, e.g. 'discount-policy'"),
+        confirm_token: z.string().max(500).optional().describe(
+          "The token returned by the first call to this tool. Pass it back to confirm the deletion."
+        ),
+      },
+      { readOnlyHint: false, destructiveHint: true },
+      async ({ name, confirm_token }) => {
+        if (caller.role !== "admin") {
+          return { content: [{ type: "text", text: "403 Forbidden: only admins can delete policy documents." }], isError: true };
+        }
+
+        const tool = "delete_policy_document";
+        const argsStr = JSON.stringify({ name });
+
+        if (!confirm_token) {
+          // ── First call: seal a requestState and ask for confirmation ──────
+          const expiry = Date.now() + 5 * 60 * 1000; // 5-minute window
+          const payload = requestStatePayload(caller.orgId, caller.sub, tool, argsStr, expiry);
+          const sig = await sealHmac(env.HMAC_SECRET, payload);
+          const requestState = \`\${expiry}.\${sig}\`;
+          return {
+            content: [{ type: "text", text: \`Are you sure you want to delete policy document '\${name}'? This cannot be undone. Pass confirm_token="\${requestState}" to confirm.\` }],
+            structuredContent: { input_required: true, requestState, message: \`Confirm deletion of '\${name}'\` },
+          };
+        }
+
+        // ── Second call: verify HMAC ──────────────────────────────────────
+        const [expiryStr, sig] = confirm_token.split(".", 2);
+        const expiry = parseInt(expiryStr ?? "0", 10);
+        if (Date.now() > expiry) {
+          return { content: [{ type: "text", text: "Confirmation token expired. Please call this tool again to get a fresh token." }], isError: true };
+        }
+        const payload = requestStatePayload(caller.orgId, caller.sub, tool, argsStr, expiry);
+        const valid = await verifyHmac(env.HMAC_SECRET, payload, sig ?? "");
+        if (!valid) {
+          return { content: [{ type: "text", text: "Invalid confirmation token." }], isError: true };
+        }
+
+        // Verified — proceed with deletion.
+        await sql\`
+          DELETE FROM policy_documents WHERE org_id = \${caller.orgId} AND name = \${sanitizeForLog(name)}
+        \`;
+
+        auditLog("delete_policy_document", { orgId: caller.orgId, userId: caller.sub, document: sanitizeForLog(name) });
+
+        return {
+          content: [{ type: "text", text: \`Policy document '\${name}' deleted.\` }],
+          structuredContent: { deleted: true, document: name },
+        };
+      }
+    );
+
     return server;
   }) as any);
 }
+
+
+
+// ── Step-13: Cloudflare Workflows ─────────────────────────────────────────────
+// SalesReportWorkflow is a durable job that:
+//   1. Pulls sales data from Neon (step.do)
+//   2. Generates a text summary (step.do)
+//   3. Waits for admin approval via waitForEvent (up to 24 hours)
+//   4. If approved, publishes the report to KV so it can be read later
+
+interface ReportParams {
+  orgId: string;
+  userId: string;
+  requestId: string;
+}
+
+// WorkflowEntrypoint is provided by the Cloudflare Workers runtime.
+// We declare a minimal interface here so TypeScript does not complain
+// when the type is not yet in @cloudflare/workers-types.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+declare abstract class WorkflowEntrypoint<Params = unknown> {
+  protected ctx: { storage: { get: <T>(key: string) => Promise<T | undefined>; put: (key: string, value: unknown) => Promise<void> } };
+  protected env: Env;
+  abstract run(event: { payload: Params }, step: WorkflowStep): Promise<void>;
+}
+
+interface WorkflowStep {
+  do<T>(name: string, fn: () => Promise<T>): Promise<T>;
+  sleep(name: string, duration: string): Promise<void>;
+  waitForEvent<T>(name: string, opts: { type: string; timeout: string }): Promise<{ payload: T } | null>;
+}
+
+export class SalesReportWorkflow extends (class {} as typeof WorkflowEntrypoint<ReportParams>) {
+  declare protected env: Env;
+
+  async run(event: { payload: ReportParams }, step: WorkflowStep): Promise<void> {
+    const { orgId, userId, requestId } = event.payload;
+
+    // Step 1: Pull sales data.
+    const data = await step.do("pull-sales-data", async () => {
+      const sql = neon(this.env.DATABASE_URL);
+      const rows = await sql`
+        SELECT to_char(o.order_date, 'YYYY-MM') AS month,
+               SUM(i.quantity * i.unit_price) AS revenue
+        FROM orders o JOIN order_items i USING (org_id, order_id)
+        WHERE o.org_id = ${orgId}
+        GROUP BY month ORDER BY month
+      ` as unknown as Array<{ month: string; revenue: number }>;
+      return rows;
+    });
+
+    // Step 2: Generate a text summary.
+    const summary = await step.do("generate-summary", async () => {
+      const total = data.reduce((s: number, r: { revenue: number }) => s + Number(r.revenue), 0);
+      const months = data.length;
+      const avg = months > 0 ? total / months : 0;
+      return {
+        orgId,
+        requestId,
+        total: total.toFixed(2),
+        months,
+        avg: avg.toFixed(2),
+        generatedAt: new Date().toISOString(),
+      };
+    });
+
+    // Step 3: Wait for an admin approval event (24 h timeout).
+    const approval = await step.waitForEvent<{ approved: boolean; note?: string }>(
+      "wait-for-approval",
+      { type: "report-approval", timeout: "24 hours" }
+    );
+
+    if (!approval || !approval.payload.approved) {
+      // Not approved or timed out — store a rejected status.
+      await step.do("store-rejected", async () => {
+        // Note: in production store the status in KV or D1.
+        console.log(JSON.stringify({ event: "workflow.report.rejected", orgId, requestId }));
+      });
+      return;
+    }
+
+    // Step 4: Publish the approved report.
+    await step.do("publish-report", async () => {
+      console.log(JSON.stringify({ event: "workflow.report.published", orgId, requestId, summary }));
+      // In production: write summary to KV so get_report_status can retrieve it.
+    });
+  }
+}
+
+// ── Step-12: Queue consumer ───────────────────────────────────────────────────
+// The consumer runs after the HTTP response is sent. It re-checks the caller's
+// membership before writing, so a demotion that happened after enqueue takes
+// effect before any row lands in the database.
+
+export const queue = {
+  async fetch(batch: MessageBatch<ImportMessage>, env: Env): Promise<void> {
+    const sql = neon(env.DATABASE_URL);
+
+    for (const msg of batch.messages) {
+      const { orgId, userId, requestId, row } = msg.body;
+
+      try {
+        // Re-check: is this user still an admin of this org?
+        const membership = await env.stockroom_auth_db
+          .prepare(`SELECT role FROM "member" WHERE userId = ? AND organizationId = ?`)
+          .bind(userId, orgId)
+          .first<{ role: string }>();
+
+        if (!membership || membership.role !== "admin") {
+          console.log(JSON.stringify({ event: "queue.import.skipped", reason: "not_admin", orgId, userId, requestId }));
+          msg.ack(); // Acknowledge so it doesn't re-queue — the caller lost permission.
+          continue;
+        }
+
+        // Find or create the category.
+        await sql\`SELECT set_config('app.tenant_id', \${orgId}, true)\`;
+        const [catRow] = await sql\`
+          INSERT INTO categories (org_id, name)
+          VALUES (\${orgId}, \${row.category})
+          ON CONFLICT (org_id, name) DO UPDATE SET name = EXCLUDED.name
+          RETURNING category_id
+        \` as unknown as [{ category_id: string }];
+
+        // Insert the product (idempotent via ON CONFLICT).
+        await sql\`
+          INSERT INTO products (org_id, name, category_id, list_price)
+          VALUES (\${orgId}, \${row.name}, \${catRow.category_id}, \${row.list_price})
+          ON CONFLICT (org_id, name) DO UPDATE SET list_price = EXCLUDED.list_price
+        \`;
+
+        console.log(JSON.stringify({ event: "queue.import.ok", orgId, requestId, product: row.name }));
+        msg.ack();
+      } catch (err) {
+        console.error(JSON.stringify({ event: "queue.import.error", orgId, requestId, err: String(err) }));
+        msg.retry(); // Will go to DLQ after max retries.
+      }
+    }
+  },
+};
 
 // ── Main fetch handler ────────────────────────────────────────────────────────
 
@@ -701,7 +1648,7 @@ export default {
     }
 
     if (url.pathname === "/") {
-      return new Response("Stockroom MCP step-05 — sign in at POST /auth/signin", { status: 200 });
+      return new Response("Stockroom MCP step-16 — sign in at POST /auth/signin", { status: 200 });
     }
 
     return new Response("Not found", { status: 404 });

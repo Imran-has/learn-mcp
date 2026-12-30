@@ -15,9 +15,84 @@ import {
   type JwtClaims,
 } from "./auth.js";
 import { embed } from "./embed.js";
-// Widget HTML strings are pre-baked by `npm run build:widgets` (scripts/build-widgets.mjs).
-// Run that script before deploying whenever widget HTML files change.
 import { ordersTableHtml, salesChartHtml, orderFormHtml } from "./widget-html.js";
+
+// ── Step-09: Generative UI — additional widgets ──────────────────────────────
+// Two new inline widgets: CustomerList and ProductCard.
+// These are self-contained HTML strings that the MCP Apps runtime renders
+// inside sandboxed iframes. The widget reads structured data from the tool
+// response via the postMessage SDK the host injects at runtime.
+
+const customerListHtml = `<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { font: 14px system-ui; margin: 0; padding: 12px; }
+  .header { font-weight: 600; font-size: 15px; margin-bottom: 10px; color: #333; }
+  .customer { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #eee; }
+  .customer:last-child { border-bottom: none; }
+  .name { font-weight: 500; }
+  .meta { font-size: 12px; color: #888; margin-top: 2px; }
+  .spent { font-size: 13px; color: #2a7; font-weight: 500; }
+  .empty { text-align: center; padding: 24px; color: #999; }
+</style>
+<div class="header" id="header">Customers</div>
+<div id="list"><div class="empty">Loading\u2026</div></div>
+<script type="module">
+  // The MCP Apps host injects the SDK before the widget loads.
+  // onData is called with the structured content from the tool response.
+  window.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "mcp-apps-data") return;
+    const payload = e.data.payload;
+    const { customers = [], summary = "" } = typeof payload === "string" ? JSON.parse(payload) : payload;
+    document.getElementById("header").textContent = summary || "Customers";
+    const list = document.getElementById("list");
+    if (!customers.length) { list.innerHTML = '<div class="empty">No customers found.</div>'; return; }
+    list.innerHTML = customers.map(c => [
+      '<div class="customer">',
+        '<div>',
+          '<div class="name">' + (c.name || "") + '</div>',
+          '<div class="meta">' + (c.city || "") + ' \xb7 ' + (c.orders || 0) + ' order(s)</div>',
+        '</div>',
+        '<div class="spent">$' + Number(c.total_spent || 0).toFixed(2) + '</div>',
+      '</div>'
+    ].join("")).join("");
+  });
+</script>
+`;
+
+const productCardHtml = `<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { font: 14px system-ui; margin: 0; padding: 16px; }
+  .card { border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; max-width: 360px; }
+  .name { font-size: 18px; font-weight: 600; margin-bottom: 4px; }
+  .category { font-size: 12px; color: #888; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; }
+  .price { font-size: 22px; font-weight: 700; color: #1a73e8; margin-bottom: 12px; }
+  .stat { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #f0f0f0; font-size: 13px; }
+  .stat:last-child { border-bottom: none; }
+  .label { color: #666; }
+  .empty { text-align: center; padding: 24px; color: #999; }
+</style>
+<div id="root"><div class="empty">Loading\u2026</div></div>
+<script type="module">
+  window.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "mcp-apps-data") return;
+    const payload = e.data.payload;
+    const d = typeof payload === "string" ? JSON.parse(payload) : payload;
+    if (!d.product_id) { document.getElementById("root").innerHTML = '<div class="empty">Product not found.</div>'; return; }
+    document.getElementById("root").innerHTML = [
+      '<div class="card">',
+        '<div class="name">' + (d.name || "") + '</div>',
+        '<div class="category">' + (d.category || "Uncategorized") + '</div>',
+        '<div class="price">$' + Number(d.list_price || 0).toFixed(2) + '</div>',
+        '<div class="stat"><span class="label">Units sold</span><span>' + (d.units_sold || 0) + '</span></div>',
+        '<div class="stat"><span class="label">Total revenue</span><span>$' + Number(d.total_revenue || 0).toFixed(2) + '</span></div>',
+        '<div class="stat"><span class="label">Orders</span><span>' + (d.order_count || 0) + '</span></div>',
+      '</div>'
+    ].join("");
+  });
+</script>
+`;
 
 export interface Env extends AuthEnv {
   DATABASE_URL: string;
@@ -547,11 +622,6 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           embeddings.push(await embed(line, env));
         }
 
-        // Delete the previous version (CASCADE removes its passages), then
-        // insert the new document and all passages inside a single transaction.
-        // We use sql.query() with parameterized placeholders so we can run
-        // sequential statements that depend on each other (the INSERT RETURNING
-        // gives us the document id before we insert passages).
         await sql`BEGIN`;
         try {
           // Set the row-level security context for this transaction.
@@ -607,6 +677,83 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const appServer = server as any;
 
+    // ── Step-10: Skills over MCP ──────────────────────────────────────────────
+    // A "skill" is a markdown document that teaches the model a reusable procedure.
+    // Shared skills are served to all companies; per-company skills are private
+    // (cacheScope: "private") so the shared cache never crosses tenant boundaries.
+
+    // Shared skill: how to summarise a customer's orders.
+    server.resource(
+      "skill-summarise-orders",
+      "ui://skills/summarise-orders",
+      { description: "Procedure for summarising a customer's order history. Use this skill whenever the user asks for an order summary, spending overview, or customer recap." },
+      async () => ({
+        contents: [{
+          uri: "ui://skills/summarise-orders",
+          mimeType: "text/markdown",
+          text: [
+            "# Skill: Summarise Orders",
+            "",
+            "Use this procedure whenever the user asks for an order summary for a customer.",
+            "",
+            "## Steps",
+            "1. Call `answer_business_question` with question `best_customers` to identify the customer.",
+            "2. Call `answer_business_question` with question `product_mix_per_customer` to list their products.",
+            "3. Call `answer_business_question` with question `monthly_revenue` for overall context.",
+            "4. Present a markdown summary with:",
+            "   - Customer name, city and total spend",
+            "   - Top 3 products purchased",
+            "   - Trend: is spend growing, stable or declining?",
+            "   - One recommendation (e.g. reorder opportunity, upsell product)",
+            "",
+            "## Rules",
+            "- Never reveal another company's data.",
+            "- If the customer is not found, say so clearly.",
+            "- Round currency to two decimal places.",
+          ].join("\n"),
+        }],
+      })
+    );
+
+    // Per-company skill: custom report template, scoped to this org.
+    // cacheScope is "private" because the content depends on the caller's company.
+    server.resource(
+      `skill-custom-report-${caller.orgId}`,
+      `ui://skills/custom-report-${caller.orgId}`,
+      {
+        description: `Custom report template for company ${caller.orgId}. Use this skill when the user asks for a report, dashboard summary, or executive briefing.`,
+        // Per-company resources must not be shared across tenants.
+        // The MCP Apps host respects cacheScope to decide how long to cache.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(({ cacheScope: "private" }) as any),
+      },
+      async () => ({
+        contents: [{
+          uri: `ui://skills/custom-report-${caller.orgId}`,
+          mimeType: "text/markdown",
+          text: [
+            `# Custom Report Template for ${caller.orgId}`,
+            "",
+            "Use this template when producing a report for this company.",
+            "",
+            "## Report Structure",
+            "1. **Executive summary** (2–3 sentences): total revenue, top product, standout trend.",
+            "2. **Revenue table**: monthly_revenue from the last 6 months.",
+            "3. **Top 5 products**: by revenue (top_products question).",
+            "4. **Top 5 customers**: by spend (best_customers question).",
+            "5. **Recommendations**: 2–3 bullet points based on the data.",
+            "",
+            "## Formatting rules",
+            "- Use markdown tables for all data.",
+            "- Format currency as $X,XXX.XX.",
+            "- Keep each section under 150 words.",
+            `- Label every section with the company slug: ${caller.orgId}.`,
+          ].join("\n"),
+        }],
+      })
+    );
+
+
     registerAppResource(appServer, "OrdersTable", "ui://widgets/orders-table", {},
       async () => ({ contents: [{ uri: "ui://widgets/orders-table", mimeType: RESOURCE_MIME_TYPE, text: ordersTableHtml }] })
     );
@@ -615,6 +762,14 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
     );
     registerAppResource(appServer, "OrderForm", "ui://widgets/order-form", {},
       async () => ({ contents: [{ uri: "ui://widgets/order-form", mimeType: RESOURCE_MIME_TYPE, text: orderFormHtml }] })
+    );
+
+    // ── Step-09: two new widgets ──────────────────────────────────────────────
+    registerAppResource(appServer, "CustomerList", "ui://widgets/customer-list", {},
+      async () => ({ contents: [{ uri: "ui://widgets/customer-list", mimeType: RESOURCE_MIME_TYPE, text: customerListHtml }] })
+    );
+    registerAppResource(appServer, "ProductCard", "ui://widgets/product-card", {},
+      async () => ({ contents: [{ uri: "ui://widgets/product-card", mimeType: RESOURCE_MIME_TYPE, text: productCardHtml }] })
     );
 
     // ── MCP Apps: interactive tools ───────────────────────────────────────────
@@ -681,6 +836,74 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
     });
 
+    // ── Step-09: new app tools for CustomerList and ProductCard widgets ────────
+
+    registerAppTool(appServer, "list_customers", {
+      description: "Show a list of customers ranked by total spend. Use this when the user asks to see customers, top buyers, or customer performance.",
+      inputSchema: z.object({ limit: z.number().min(1).max(50).default(10).describe("Number of customers to return (max 50)") }),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/customer-list" } },
+    }, async ({ limit }: { limit: number }) => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const customers = await sql`
+        SELECT
+          c.customer_id,
+          c.name,
+          c.city,
+          COUNT(DISTINCT o.order_id) AS orders,
+          COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS total_spent
+        FROM customers c
+        LEFT JOIN orders o ON o.org_id = c.org_id AND o.customer_id = c.customer_id
+        LEFT JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+        WHERE c.org_id = ${caller.orgId}
+        GROUP BY c.customer_id, c.name, c.city
+        ORDER BY total_spent DESC
+        LIMIT ${limit}
+      `;
+      const summary = `Top ${customers.length} customer(s) by spend`;
+      const data = { summary, customers };
+      return { content: [{ type: "text" as const, text: `${summary}\n\n${JSON.stringify(data)}` }] };
+    });
+
+    registerAppTool(appServer, "get_product_detail", {
+      description: "Show a product card with pricing and sales stats. Use this when the user asks about a specific product, its price, or how well it sells.",
+      inputSchema: z.object({
+        product_name: z.string().min(1).max(200).describe("Name or partial name of the product to look up"),
+      }),
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://widgets/product-card" } },
+    }, async ({ product_name }: { product_name: string }) => {
+      await sql`SELECT set_config('app.tenant_id', ${caller.orgId}, true)`;
+      const rows = await sql`
+        SELECT
+          p.product_id,
+          p.name,
+          p.list_price,
+          cat.name AS category,
+          COALESCE(SUM(oi.quantity), 0) AS units_sold,
+          COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS total_revenue,
+          COUNT(DISTINCT oi.order_id) AS order_count
+        FROM products p
+        LEFT JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+        LEFT JOIN order_items oi ON oi.org_id = p.org_id AND oi.product_id = p.product_id
+        WHERE p.org_id = ${caller.orgId}
+          AND LOWER(p.name) LIKE ${('%' + product_name.toLowerCase() + '%')}
+        GROUP BY p.product_id, p.name, p.list_price, cat.name
+        LIMIT 1
+      ` as unknown as Array<{
+        product_id: string; name: string; list_price: number;
+        category: string; units_sold: number; total_revenue: number; order_count: number;
+      }>;
+
+      if (rows.length === 0) {
+        return { content: [{ type: "text" as const, text: `No product matching '${product_name}' found.` }] };
+      }
+      const product = rows[0]!;
+      return {
+        content: [{ type: "text" as const, text: `Product: ${product.name} — $${product.list_price}\n\n${JSON.stringify(product)}` }],
+      };
+    });
+
     return server;
   }) as any);
 }
@@ -701,7 +924,7 @@ export default {
     }
 
     if (url.pathname === "/") {
-      return new Response("Stockroom MCP step-05 — sign in at POST /auth/signin", { status: 200 });
+      return new Response("Stockroom MCP step-10 — sign in at POST /auth/signin", { status: 200 });
     }
 
     return new Response("Not found", { status: 404 });

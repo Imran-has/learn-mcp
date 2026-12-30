@@ -14,6 +14,25 @@
 	"ai": {
 		"binding": "AI"
 	},
+	"kv_namespaces": [
+		{ "binding": "STOCKROOM_KV", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }
+	],
+	"durable_objects": {
+		"bindings": [
+			{ "name": "DRAFT_ORDER_DO", "class_name": "DraftOrderDO" },
+			{ "name": "RATE_LIMIT_DO", "class_name": "RateLimitDO" }
+		]
+	},
+	"migrations": [
+		{ "tag": "v1", "new_classes": ["DraftOrderDO", "RateLimitDO"] }
+	],
+	"queues": {
+		"producers": [{ "queue": "stockroom-import-queue", "binding": "IMPORT_QUEUE" }],
+		"consumers": [{ "queue": "stockroom-import-queue", "dead_letter_queue": "stockroom-import-dlq" }]
+	},
+	"workflows": [
+		{ "name": "sales-report-workflow", "binding": "SALES_REPORT_WORKFLOW", "class_name": "SalesReportWorkflow" }
+	],
 	"rules": [
 		{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }
 	]
