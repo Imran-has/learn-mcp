@@ -21,7 +21,7 @@
 		]
 	},
 	"migrations": [
-		{ "tag": "v1", "new_classes": ["DraftOrderDO", "RateLimitDO"] }
+		{ "tag": "v1", "new_sqlite_classes": ["DraftOrderDO", "RateLimitDO"] }
 	],
 	"rules": [
 		{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }

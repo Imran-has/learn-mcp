@@ -1008,19 +1008,19 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         }
 
         // Look up the product to get name and price (tenant-scoped).
-        const products = await sql\`
+        const products = await sql`
           SELECT name, list_price FROM products
           WHERE org_id = \${caller.orgId} AND product_id = \${product_id}
           LIMIT 1
-        \` as unknown as Array<{ name: string; list_price: number }>;
+        ` as unknown as Array<{ name: string; list_price: number }>;
 
         if (products.length === 0) {
-          return { content: [{ type: "text", text: \`Product \${product_id} not found in your catalogue.\` }], isError: true };
+          return { content: [{ type: "text", text: `Product \${product_id} not found in your catalogue.` }], isError: true };
         }
         const product = products[0]!;
 
         // Write to the draft DO for this user.
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         const res = await stub.fetch("https://do/draft?action=add", {
           method: "POST",
@@ -1029,7 +1029,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         const draft = await res.json() as { lines: unknown[]; ok: boolean };
 
         return {
-          content: [{ type: "text", text: \`Added \${quantity}x \${product.name} to draft. Draft has \${draft.lines.length} line(s).\` }],
+          content: [{ type: "text", text: `Added \${quantity}x \${product.name} to draft. Draft has \${draft.lines.length} line(s).` }],
           structuredContent: { draft },
         };
       }
@@ -1041,7 +1041,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       {},
       { readOnlyHint: true, openWorldHint: false },
       async () => {
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         const res = await stub.fetch("https://do/draft?action=view");
         const draft = await res.json() as { lines: Array<{ name: string; quantity: number; unit_price: number }>; total: number };
@@ -1050,7 +1050,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           return { content: [{ type: "text", text: "Your draft order is empty." }], structuredContent: { empty: true } };
         }
         return {
-          content: [{ type: "text", text: \`Draft: \${draft.lines.length} line(s), total $\${draft.total.toFixed(2)}.\` }],
+          content: [{ type: "text", text: `Draft: \${draft.lines.length} line(s), total $\${draft.total.toFixed(2)}.` }],
           structuredContent: { draft },
         };
       }
@@ -1062,7 +1062,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       {},
       { readOnlyHint: false, destructiveHint: true },
       async () => {
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         await stub.fetch("https://do/draft?action=clear", { method: "POST" });
         return {
@@ -1079,7 +1079,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       { readOnlyHint: false, destructiveHint: false },
       async () => {
         // Read the draft first.
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         const res = await stub.fetch("https://do/draft?action=view");
         const draft = await res.json() as { lines: Array<{ product_id: string; name: string; quantity: number; unit_price: number }>; total: number };
@@ -1089,34 +1089,34 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         }
 
         // Insert into Neon inside a transaction.
-        await sql\`BEGIN\`;
+        await sql`BEGIN`;
         try {
-          await sql\`SELECT set_config('app.tenant_id', \${caller.orgId}, true)\`;
+          await sql`SELECT set_config('app.tenant_id', \${caller.orgId}, true)`;
 
           // Pick a customer_id — use a placeholder "self" customer for the demo.
           // In production this would come from the authenticated user's linked customer record.
-          const customers = await sql\`
+          const customers = await sql`
             SELECT customer_id FROM customers WHERE org_id = \${caller.orgId} LIMIT 1
-          \` as unknown as Array<{ customer_id: string }>;
+          ` as unknown as Array<{ customer_id: string }>;
           const customerId = customers[0]?.customer_id ?? "unknown";
 
-          const [orderRow] = await sql\`
+          const [orderRow] = await sql`
             INSERT INTO orders (org_id, customer_id, order_date)
             VALUES (\${caller.orgId}, \${customerId}, CURRENT_DATE)
             RETURNING order_id
-          \` as unknown as [{ order_id: string }];
+          ` as unknown as [{ order_id: string }];
           const orderId = orderRow.order_id;
 
           for (const line of draft.lines) {
-            await sql\`
+            await sql`
               INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price)
               VALUES (\${caller.orgId}, \${orderId}, \${line.product_id}, \${line.quantity}, \${line.unit_price})
-            \`;
+            `;
           }
 
-          await sql\`COMMIT\`;
+          await sql`COMMIT`;
         } catch (err) {
-          await sql\`ROLLBACK\`;
+          await sql`ROLLBACK`;
           throw err;
         }
 
@@ -1124,7 +1124,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         await stub.fetch("https://do/draft?action=clear", { method: "POST" });
 
         return {
-          content: [{ type: "text", text: \`Order confirmed with \${draft.lines.length} line(s) totalling $\${draft.total.toFixed(2)}.\` }],
+          content: [{ type: "text", text: `Order confirmed with \${draft.lines.length} line(s) totalling $\${draft.total.toFixed(2)}.` }],
           structuredContent: { confirmed: true, lines: draft.lines.length, total: draft.total },
         };
       }

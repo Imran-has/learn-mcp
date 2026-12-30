@@ -21,11 +21,10 @@
 		]
 	},
 	"migrations": [
-		{ "tag": "v1", "new_classes": ["DraftOrderDO", "RateLimitDO"] }
+		{ "tag": "v1", "new_sqlite_classes": ["DraftOrderDO", "RateLimitDO"] }
 	],
 	"queues": {
-		"producers": [{ "queue": "stockroom-import-queue", "binding": "IMPORT_QUEUE" }],
-		"consumers": [{ "queue": "stockroom-import-queue", "dead_letter_queue": "stockroom-import-dlq" }]
+		"producers": [{ "queue": "stockroom-import-queue", "binding": "IMPORT_QUEUE" }]
 	},
 	"rules": [
 		{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }

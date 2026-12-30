@@ -471,7 +471,7 @@ async function verifyHmac(secret: string, payload: string, sig: string): Promise
 
 /** Build the canonical payload string for a requestState. */
 function requestStatePayload(orgId: string, userId: string, tool: string, args: string, expiry: number): string {
-  return \`\${orgId}:\${userId}:\${tool}:\${args}:\${expiry}\`;
+  return `\${orgId}:\${userId}:\${tool}:\${args}:\${expiry}`;
 }
 
 // ── MCP handler factory ───────────────────────────────────────────────────────
@@ -1068,19 +1068,19 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         }
 
         // Look up the product to get name and price (tenant-scoped).
-        const products = await sql\`
+        const products = await sql`
           SELECT name, list_price FROM products
           WHERE org_id = \${caller.orgId} AND product_id = \${product_id}
           LIMIT 1
-        \` as unknown as Array<{ name: string; list_price: number }>;
+        ` as unknown as Array<{ name: string; list_price: number }>;
 
         if (products.length === 0) {
-          return { content: [{ type: "text", text: \`Product \${product_id} not found in your catalogue.\` }], isError: true };
+          return { content: [{ type: "text", text: `Product \${product_id} not found in your catalogue.` }], isError: true };
         }
         const product = products[0]!;
 
         // Write to the draft DO for this user.
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         const res = await stub.fetch("https://do/draft?action=add", {
           method: "POST",
@@ -1089,7 +1089,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         const draft = await res.json() as { lines: unknown[]; ok: boolean };
 
         return {
-          content: [{ type: "text", text: \`Added \${quantity}x \${product.name} to draft. Draft has \${draft.lines.length} line(s).\` }],
+          content: [{ type: "text", text: `Added \${quantity}x \${product.name} to draft. Draft has \${draft.lines.length} line(s).` }],
           structuredContent: { draft },
         };
       }
@@ -1101,7 +1101,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       {},
       { readOnlyHint: true, openWorldHint: false },
       async () => {
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         const res = await stub.fetch("https://do/draft?action=view");
         const draft = await res.json() as { lines: Array<{ name: string; quantity: number; unit_price: number }>; total: number };
@@ -1110,7 +1110,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           return { content: [{ type: "text", text: "Your draft order is empty." }], structuredContent: { empty: true } };
         }
         return {
-          content: [{ type: "text", text: \`Draft: \${draft.lines.length} line(s), total $\${draft.total.toFixed(2)}.\` }],
+          content: [{ type: "text", text: `Draft: \${draft.lines.length} line(s), total $\${draft.total.toFixed(2)}.` }],
           structuredContent: { draft },
         };
       }
@@ -1122,7 +1122,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       {},
       { readOnlyHint: false, destructiveHint: true },
       async () => {
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         await stub.fetch("https://do/draft?action=clear", { method: "POST" });
         return {
@@ -1139,7 +1139,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       { readOnlyHint: false, destructiveHint: false },
       async () => {
         // Read the draft first.
-        const doId = env.DRAFT_ORDER_DO.idFromName(\`org:\${caller.orgId}:user:\${caller.sub}\`);
+        const doId = env.DRAFT_ORDER_DO.idFromName(`org:\${caller.orgId}:user:\${caller.sub}`);
         const stub = env.DRAFT_ORDER_DO.get(doId);
         const res = await stub.fetch("https://do/draft?action=view");
         const draft = await res.json() as { lines: Array<{ product_id: string; name: string; quantity: number; unit_price: number }>; total: number };
@@ -1149,34 +1149,34 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         }
 
         // Insert into Neon inside a transaction.
-        await sql\`BEGIN\`;
+        await sql`BEGIN`;
         try {
-          await sql\`SELECT set_config('app.tenant_id', \${caller.orgId}, true)\`;
+          await sql`SELECT set_config('app.tenant_id', \${caller.orgId}, true)`;
 
           // Pick a customer_id — use a placeholder "self" customer for the demo.
           // In production this would come from the authenticated user's linked customer record.
-          const customers = await sql\`
+          const customers = await sql`
             SELECT customer_id FROM customers WHERE org_id = \${caller.orgId} LIMIT 1
-          \` as unknown as Array<{ customer_id: string }>;
+          ` as unknown as Array<{ customer_id: string }>;
           const customerId = customers[0]?.customer_id ?? "unknown";
 
-          const [orderRow] = await sql\`
+          const [orderRow] = await sql`
             INSERT INTO orders (org_id, customer_id, order_date)
             VALUES (\${caller.orgId}, \${customerId}, CURRENT_DATE)
             RETURNING order_id
-          \` as unknown as [{ order_id: string }];
+          ` as unknown as [{ order_id: string }];
           const orderId = orderRow.order_id;
 
           for (const line of draft.lines) {
-            await sql\`
+            await sql`
               INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price)
               VALUES (\${caller.orgId}, \${orderId}, \${line.product_id}, \${line.quantity}, \${line.unit_price})
-            \`;
+            `;
           }
 
-          await sql\`COMMIT\`;
+          await sql`COMMIT`;
         } catch (err) {
-          await sql\`ROLLBACK\`;
+          await sql`ROLLBACK`;
           throw err;
         }
 
@@ -1184,7 +1184,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         await stub.fetch("https://do/draft?action=clear", { method: "POST" });
 
         return {
-          content: [{ type: "text", text: \`Order confirmed with \${draft.lines.length} line(s) totalling $\${draft.total.toFixed(2)}.\` }],
+          content: [{ type: "text", text: `Order confirmed with \${draft.lines.length} line(s) totalling $\${draft.total.toFixed(2)}.` }],
           structuredContent: { confirmed: true, lines: draft.lines.length, total: draft.total },
         };
       }
@@ -1214,10 +1214,10 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
 
         for (const line of lines) {
           const parts = line.split(",");
-          if (parts.length < 3) { errors.push(\`Skipped malformed row: \${line}\`); continue; }
+          if (parts.length < 3) { errors.push(`Skipped malformed row: \${line}`); continue; }
           const [name, category, priceStr] = parts;
           const list_price = parseFloat(priceStr ?? "0");
-          if (isNaN(list_price) || list_price < 0) { errors.push(\`Skipped bad price: \${line}\`); continue; }
+          if (isNaN(list_price) || list_price < 0) { errors.push(`Skipped bad price: \${line}`); continue; }
 
           await env.IMPORT_QUEUE.send({
             orgId: caller.orgId,
@@ -1229,7 +1229,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         }
 
         return {
-          content: [{ type: "text", text: \`Enqueued \${enqueued} product(s) for import. requestId: \${requestId}\${errors.length ? " Errors: " + errors.join("; ") : ""}\` }],
+          content: [{ type: "text", text: `Enqueued \${enqueued} product(s) for import. requestId: \${requestId}\${errors.length ? " Errors: " + errors.join("; ") : ""}` }],
           structuredContent: { requestId, enqueued, errors },
         };
       }
@@ -1253,7 +1253,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           params: { orgId: caller.orgId, userId: caller.sub, requestId },
         });
         return {
-          content: [{ type: "text", text: \`Sales report workflow started. Instance ID: \${instance.id}. Use check_report_status to track progress.\` }],
+          content: [{ type: "text", text: `Sales report workflow started. Instance ID: \${instance.id}. Use check_report_status to track progress.` }],
           structuredContent: { instanceId: instance.id, requestId },
         };
       }
@@ -1270,7 +1270,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         const instance = await env.SALES_REPORT_WORKFLOW.get(instance_id);
         const status = await instance.status();
         return {
-          content: [{ type: "text", text: \`Workflow \${instance_id}: \${status.status}\${status.error ? " — " + status.error : ""}\` }],
+          content: [{ type: "text", text: `Workflow \${instance_id}: \${status.status}\${status.error ? " — " + status.error : ""}` }],
           structuredContent: { instanceId: instance_id, status },
         };
       }
@@ -1291,7 +1291,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         const instance = await env.SALES_REPORT_WORKFLOW.get(instance_id);
         await instance.sendEvent({ type: "report-approval", payload: { approved: true, note } });
         return {
-          content: [{ type: "text", text: \`Report \${instance_id} approved.\${note ? " Note: " + note : ""}\` }],
+          content: [{ type: "text", text: `Report \${instance_id} approved.\${note ? " Note: " + note : ""}` }],
           structuredContent: { instanceId: instance_id, approved: true },
         };
       }
@@ -1313,17 +1313,17 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       { readOnlyHint: true, openWorldHint: false },
       async ({ task_id }) => {
         // Task keys are tenant-scoped so one org can't read another's tasks.
-        const key = \`org:\${caller.orgId}:task:\${task_id}\`;
+        const key = `org:\${caller.orgId}:task:\${task_id}`;
         const raw = await env.STOCKROOM_KV.get(key);
         if (!raw) {
-          return { content: [{ type: "text", text: \`Task \${task_id} not found.\` }], isError: true };
+          return { content: [{ type: "text", text: `Task \${task_id} not found.` }], isError: true };
         }
         const task = JSON.parse(raw) as {
           task_id: string; status: string; orgId: string;
           startedAt: string; updatedAt: string; note?: string;
         };
         return {
-          content: [{ type: "text", text: \`Task \${task_id}: \${task.status}\${task.note ? " — " + task.note : ""}\` }],
+          content: [{ type: "text", text: `Task \${task_id}: \${task.status}\${task.note ? " — " + task.note : ""}` }],
           structuredContent: { task },
         };
       }
@@ -1346,11 +1346,11 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       },
       { readOnlyHint: false, destructiveHint: false },
       async ({ threshold }) => {
-        const key = \`org:\${caller.orgId}:sub:low_stock\`;
+        const key = `org:\${caller.orgId}:sub:low_stock`;
         const sub = { orgId: caller.orgId, userId: caller.sub, threshold, createdAt: new Date().toISOString() };
         await env.STOCKROOM_KV.put(key, JSON.stringify(sub));
         return {
-          content: [{ type: "text", text: \`Subscribed to low-stock alerts with threshold \${threshold} units.\` }],
+          content: [{ type: "text", text: `Subscribed to low-stock alerts with threshold \${threshold} units.` }],
           structuredContent: { subscribed: true, threshold },
         };
       }
@@ -1362,7 +1362,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       {},
       { readOnlyHint: false, destructiveHint: false },
       async () => {
-        const key = \`org:\${caller.orgId}:sub:low_stock\`;
+        const key = `org:\${caller.orgId}:sub:low_stock`;
         await env.STOCKROOM_KV.delete(key);
         return {
           content: [{ type: "text", text: "Low-stock subscription removed." }],
@@ -1378,7 +1378,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
       { readOnlyHint: true, openWorldHint: false },
       async () => {
         // Load this org's subscription from KV.
-        const key = \`org:\${caller.orgId}:sub:low_stock\`;
+        const key = `org:\${caller.orgId}:sub:low_stock`;
         const raw = await env.STOCKROOM_KV.get(key);
         if (!raw) {
           return {
@@ -1389,8 +1389,8 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         const sub = JSON.parse(raw) as { threshold: number };
 
         // Find products whose total units sold is below the threshold.
-        await sql\`SELECT set_config('app.tenant_id', \${caller.orgId}, true)\`;
-        const rows = await sql\`
+        await sql`SELECT set_config('app.tenant_id', \${caller.orgId}, true)`;
+        const rows = await sql`
           SELECT p.product_id, p.name, p.list_price,
                  COALESCE(SUM(oi.quantity), 0) AS units_sold
           FROM products p
@@ -1400,7 +1400,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           HAVING COALESCE(SUM(oi.quantity), 0) < \${sub.threshold}
           ORDER BY units_sold ASC
           LIMIT 20
-        \` as unknown as Array<{ product_id: string; name: string; list_price: number; units_sold: number }>;
+        ` as unknown as Array<{ product_id: string; name: string; list_price: number; units_sold: number }>;
 
         if (rows.length === 0) {
           return {
@@ -1421,7 +1421,7 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         };
 
         return {
-          content: [{ type: "text", text: \`\${rows.length} product(s) below threshold \${sub.threshold}: \${rows.map((r) => r.name).join(", ")}.\` }],
+          content: [{ type: "text", text: `\${rows.length} product(s) below threshold \${sub.threshold}: \${rows.map((r) => r.name).join(", ")}.` }],
           structuredContent: eventData,
         };
       }
@@ -1456,10 +1456,10 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
           const expiry = Date.now() + 5 * 60 * 1000; // 5-minute window
           const payload = requestStatePayload(caller.orgId, caller.sub, tool, argsStr, expiry);
           const sig = await sealHmac(env.HMAC_SECRET, payload);
-          const requestState = \`\${expiry}.\${sig}\`;
+          const requestState = `\${expiry}.\${sig}`;
           return {
-            content: [{ type: "text", text: \`Are you sure you want to delete policy document '\${name}'? This cannot be undone. Pass confirm_token="\${requestState}" to confirm.\` }],
-            structuredContent: { input_required: true, requestState, message: \`Confirm deletion of '\${name}'\` },
+            content: [{ type: "text", text: `Are you sure you want to delete policy document '\${name}'? This cannot be undone. Pass confirm_token="\${requestState}" to confirm.` }],
+            structuredContent: { input_required: true, requestState, message: `Confirm deletion of '\${name}'` },
           };
         }
 
@@ -1476,14 +1476,14 @@ function makeMcpHandler(env: Env, caller: JwtClaims) {
         }
 
         // Verified — proceed with deletion.
-        await sql\`
+        await sql`
           DELETE FROM policy_documents WHERE org_id = \${caller.orgId} AND name = \${sanitizeForLog(name)}
-        \`;
+        `;
 
         auditLog("delete_policy_document", { orgId: caller.orgId, userId: caller.sub, document: sanitizeForLog(name) });
 
         return {
-          content: [{ type: "text", text: \`Policy document '\${name}' deleted.\` }],
+          content: [{ type: "text", text: `Policy document '\${name}' deleted.` }],
           structuredContent: { deleted: true, document: name },
         };
       }
@@ -1607,20 +1607,20 @@ export const queue = {
         }
 
         // Find or create the category.
-        await sql\`SELECT set_config('app.tenant_id', \${orgId}, true)\`;
-        const [catRow] = await sql\`
+        await sql`SELECT set_config('app.tenant_id', \${orgId}, true)`;
+        const [catRow] = await sql`
           INSERT INTO categories (org_id, name)
           VALUES (\${orgId}, \${row.category})
           ON CONFLICT (org_id, name) DO UPDATE SET name = EXCLUDED.name
           RETURNING category_id
-        \` as unknown as [{ category_id: string }];
+        ` as unknown as [{ category_id: string }];
 
         // Insert the product (idempotent via ON CONFLICT).
-        await sql\`
+        await sql`
           INSERT INTO products (org_id, name, category_id, list_price)
           VALUES (\${orgId}, \${row.name}, \${catRow.category_id}, \${row.list_price})
           ON CONFLICT (org_id, name) DO UPDATE SET list_price = EXCLUDED.list_price
-        \`;
+        `;
 
         console.log(JSON.stringify({ event: "queue.import.ok", orgId, requestId, product: row.name }));
         msg.ack();
